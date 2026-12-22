@@ -13,7 +13,7 @@ const mo = b => fr(b / 1048576, b < 1e7 ? 1 : 0) + ' Mo';
 let tt; function toast(s) { const t = $('#toast'); t.textContent = s; t.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), 4500); }
 
 /* ---------- carte ---------- */
-const map = L.map('map', { zoomControl: false, renderer: L.canvas({ tolerance: 9, padding: .3 }), maxZoom: 19 }).setView([46.5, 2.6], 6);
+const map = L.map('map', { rotate: true, touchRotate: true, rotateControl: false, pitchDrag: false, zoomControl: false, renderer: L.canvas({ tolerance: 9, padding: .3 }), maxZoom: 19 }).setView([46.5, 2.6], 6);
 L.control.zoom({ position: 'bottomright' }).addTo(map); L.control.scale({ imperial: false }).addTo(map); map.attributionControl.setPrefix('');
 const OSMC = '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 const bases = {
@@ -31,7 +31,7 @@ map.attributionControl.addAttribution('Sentiers : <a href="https://hiking.waymar
 setBase('ign');
 async function autoBase(p) { if (baseChosen || !navigator.onLine) return; try { setBase(await ignCovers(p) ? 'ign' : 'topo'); } catch { } }
 const trails = L.layerGroup().addTo(map), sel = L.layerGroup().addTo(map), extra = L.layerGroup().addTo(map), draft = L.layerGroup().addTo(map), over = L.layerGroup().addTo(map);
-new ResizeObserver(() => map.invalidateSize({ pan: false })).observe($('#map'));
+new ResizeObserver(() => { map.invalidateSize({ pan: false }); if (me && follow) map.setView(me.ll, map.getZoom(), { animate: false }); }).observe($('#map'));
 
 function drawRoute(hike, fit = true) {
   sel.clearLayers(); extra.clearLayers();
@@ -48,18 +48,18 @@ function drawRoute(hike, fit = true) {
   L.polyline(ll, { color: '#fff', weight: 9, opacity: .9, interactive: false }).addTo(sel);
   L.polyline(ll, { color: '#d6005c', weight: 5, interactive: false }).addTo(sel);
   const a = ll[0][0]; L.circleMarker(a, { radius: 7, color: '#fff', weight: 3, fillColor: '#1b1f1e', fillOpacity: 1 }).bindTooltip('Départ').addTo(sel);
-  if (fit) map.fitBounds(L.latLngBounds(ll.flat()), { padding: [30, 30] });
+  if (fit) release(), map.fitBounds(L.latLngBounds(ll.flat()), { padding: [30, 30] });
 }
 
 /* ---------- position ---------- */
 let me = null, meMark, meAcc, watch = null, follow = false;
 const geoErr = e => toast(!window.isSecureContext ? 'Le GPS exige une adresse en https.' : e.code === 1 ? 'Accès à la position refusé. Autorise-le dans les réglages du navigateur.' : 'Position introuvable pour le moment. Réessaie à ciel ouvert.');
 function showMe(p) {
-  const c = p.coords, ll = [c.latitude, c.longitude]; me = { ll, acc: c.accuracy, alt: c.altitude, t: p.timestamp };
+  const c = p.coords, ll = [c.latitude, c.longitude]; me = { ll, acc: c.accuracy, alt: c.altitude, t: p.timestamp, course: me?.course ?? null };
   if (!meMark) { meAcc = L.circle(ll, { radius: 1, weight: 1, color: '#0b62d6', fillOpacity: .1, interactive: false }).addTo(map); meMark = L.marker(ll, { interactive: false, zIndexOffset: 1000, icon: L.divIcon({ className: '', iconSize: [20, 20], html: '<div class="me"><i class="no"></i></div>' }) }).addTo(map); }
   meMark.setLatLng(ll); meAcc.setLatLng(ll).setRadius(c.accuracy);
-  me.course = c.speed > .4 && c.heading >= 0 ? c.heading : null;
-  if (follow) map.setView(ll, Math.max(map.getZoom(), 15));
+  me.now = c.speed > .4 && c.heading >= 0 ? c.heading : null; if (me.now != null) me.course = me.now; // à l'arrêt, on garde la dernière direction connue
+  if (follow && !map.touchGestures?._gesture) map.setView(ll, Math.max(map.getZoom(), 15));
   if (nav) navStep(c, p.timestamp); aim();
 }
 function startWatch() { if (watch == null) watch = navigator.geolocation.watchPosition(showMe, e => { if (e.code === 1) geoErr(e); }, { enableHighAccuracy: true, maximumAge: 2000 }); }
@@ -70,8 +70,31 @@ function locate() {
   });
 }
 const setFollow = v => { follow = v; $('#btn-locate').classList.toggle('on', v); };
-$('#btn-locate').onclick = async () => { try { const p = me ? me.ll : await locate(); if (nav) setFollow(true); map.setView(p, Math.max(map.getZoom(), 15)); } catch { } };
-map.on('dragstart', () => setFollow(false));
+$('#btn-locate').onclick = async () => { askCompass(); try { const p = me ? me.ll : await locate(); setFollow(true); map.setView(p, Math.max(map.getZoom(), 15)); aim(); } catch { } };
+map.on('dragstart', () => { setFollow(false); setHeadUp(false); });
+
+/* ---------- rotation de la carte ---------- */
+let headUp = false, auto = false, byHand = false;
+const mapTurn = () => turn(0, map.getBearing()); // -180 à 180, positif = carte tournée vers la droite
+function setMapTurn(b) { auto = true; map.setBearing(b); auto = false; }
+function setHeadUp(v) { headUp = v; $('#btn-north').classList.toggle('on', v); }
+/* Avant un recadrage demandé par l'appli : on arrête de suivre et on remet le nord en haut. */
+function release() { if (nav) return; setFollow(false); setHeadUp(false); if (mapTurn()) setMapTurn(0); }
+function northUp() { setHeadUp(false); byHand = false; auto = true; map.resetNorth({ duration: .3 }); setTimeout(() => { auto = false; }, 400); }
+map.on('rotate', () => {
+  $('#btn-north svg').style.transform = `rotate(${mapTurn()}deg)`;
+  if (!auto) { byHand = true; if (headUp) setHeadUp(false); }
+  if (!aiming) aiming = requestAnimationFrame(() => { aiming = 0; aim(); });
+});
+map.on('moveend', () => { if (byHand && !map.touchGestures?._gesture) { byHand = false; if (mapTurn() && Math.abs(mapTurn()) < 8) northUp(); } }); // un zoom à deux doigts ne penche pas la carte
+/* Bouton boussole : carte tournée -> nord en haut ; nord en haut -> la carte tourne avec le téléphone. */
+$('#btn-north').onclick = async () => {
+  if (headUp || Math.abs(mapTurn()) > 1) { northUp(); return toast('Nord en haut.'); }
+  await askCompass(true); if (compass.h == null) await new Promise(r => setTimeout(r, 600));
+  if (compass.h == null) return canAsk() && compass.no ? 0 : toast('Pas de boussole sur cet appareil. Tourne la carte avec deux doigts.');
+  try { const p = me ? me.ll : await locate(); setHeadUp(true); setFollow(true); map.setView(p, Math.max(map.getZoom(), 15)); aim(); toast('La carte tourne avec toi.'); } catch { }
+};
+document.addEventListener('click', () => { if (me) askCompass(); }); // iPhone : l'autorisation ne peut être demandée que pendant un appui
 
 /* ---------- navigation entre écrans ---------- */
 let tab = 'explore', nav = null, viewNo = 0;
@@ -93,7 +116,7 @@ const online = () => { $('#offline').hidden = navigator.onLine; }; addEventListe
 const ex = { center: null, label: '', radius: 5000, len: '', results: null, busy: false, err: '', no: 0, dests: null, kind: '', more: false };
 async function runSearch(center, label, quiet) {
   const no = ++ex.no; Object.assign(ex, { center, label, busy: true, err: '', results: null, dests: null, more: false }); $('#btn-area').hidden = true;
-  if (!quiet) { trails.clearLayers(); if (tab === 'explore') explore(); map.fitBounds(L.latLng(center).toBounds(ex.radius * 2)); }
+  if (!quiet) { trails.clearLayers(); if (tab === 'explore') explore(); release(); map.fitBounds(L.latLng(center).toBounds(ex.radius * 2)); }
   autoBase(center);
   destinations(center, ex.radius).catch(() => []).then(d => { if (no !== ex.no) return; ex.dests = d; if (tab === 'explore' && !ex.open) explore(true); });
   try { const r = await searchArea(center, ex.radius); if (no !== ex.no) return; ex.results = r; }
@@ -113,7 +136,7 @@ function explore(keep) {
       places.replaceChildren(h('ul.list', 0, r.map(x => h('li', 0, h('button', { style: 'grid-template-columns:1fr', onclick: () => pick(x) }, h('span', 0, h('b', 0, x.name), h('small', 0, x.where)))))));
     } catch { places.replaceChildren(h('p.warn', 0, navigator.onLine ? 'La recherche de lieux ne répond pas. Réessaie dans un instant.' : 'La recherche a besoin d\'Internet.')); }
   } }, q, h('button.btn', { type: 'submit' }, 'Chercher'));
-  const near = h('button.btn.main.wide', { onclick: async () => { near.disabled = true; near.textContent = 'Recherche de ta position…'; try { await runSearch(await locate(), 'ta position'); } catch { explore(); } } }, 'Sentiers autour de moi');
+  const near = h('button.btn.main.wide', { onclick: async () => { askCompass(); near.disabled = true; near.textContent = 'Recherche de ta position…'; try { await runSearch(await locate(), 'ta position'); } catch { explore(); } } }, 'Sentiers autour de moi');
   const out = [form, places, near];
   if (ex.center) {
     const opt = (v, t, cur) => h('option', { value: v, selected: String(cur) === String(v) }, t);
@@ -162,7 +185,7 @@ async function openDest(d) {
     } }, 'Partir de ma position'));
   const no = viewNo, open = async w => { over.clearLayers(); detail(await Hikes.get(w.id) || w, again); };
   L.circleMarker(d.p, { radius: 8, color: '#fff', weight: 3, fillColor: '#1b1f1e', fillOpacity: 1 }).bindTooltip(h('span', 0, d.name), { permanent: true, direction: 'top', offset: [0, -8] }).addTo(sel);
-  map.setView(d.p, 13); autoBase(d.p);
+  release(); map.setView(d.p, 13); autoBase(d.p);
   const draw = (l, done) => {
     if (no !== viewNo) return; over.clearLayers();
     const top = l.slice(0, 5);
@@ -171,7 +194,7 @@ async function openDest(d) {
       const hi = on => () => { line.setStyle(on ? { color: '#d6005c', weight: 6, opacity: 1 } : { color: '#6d1f9c', weight: 4, opacity: .8 }); if (on) line.bringToFront(); };
       return h('li', 0, h('button', { style: 'grid-template-columns:1fr auto', onclick: () => open(w), onmouseenter: hi(true), onmouseleave: hi(false) }, h('span', 0, h('b', 0, 'Depuis ' + w.from), h('small', 0, `${w.sac === null ? 'Difficulté inconnue, ' : w.sac > 3 ? `Haute montagne (T${w.sac}), ` : ''}${w.short ? 'S\'arrête sous le sommet, ' : ''}+${fr(w.up)} m, ${dur(hikeTime(w.len, w.up, w.down))} aller-retour`)), h('span.km', 0, km(w.len))));
     })), done ? '' : h('p.soft', { role: 'status', style: 'margin-top:12px' }, 'Calcul des autres départs…'));
-    if (done && top.length) map.fitBounds(L.latLngBounds(top.flatMap(w => w.segs[0].map(p => [p[0], p[1]]))), { padding: [40, 40] });
+    if (done && top.length) release(), map.fitBounds(L.latLngBounds(top.flatMap(w => w.segs[0].map(p => [p[0], p[1]]))), { padding: [40, 40] });
   };
   if (found.has(key)) return draw(found.get(key), true);
   box.replaceChildren(h('p.soft.block', { role: 'status' }, 'Recherche des départs possibles…'));
@@ -325,7 +348,7 @@ async function addPoint(p) {
 map.on('click', e => { toggleLayers(false); if (tab === 'create' && !nav && view.querySelector('h1')?.textContent === 'Trace ton parcours') addPoint([e.latlng.lat, e.latlng.lng]); });
 
 /* ---------- boussole ---------- */
-const compass = { h: null, bad: false }; let aiming = 0;
+const compass = { h: null, bad: false, no: false, asked: false }; let aiming = 0;
 const canAsk = () => typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function';
 function onTurn(e) {
   let a = null; // iOS donne le cap directement ; ailleurs, seul un angle absolu (repéré sur le nord) est utilisable
@@ -337,17 +360,22 @@ function onTurn(e) {
   if (!aiming) aiming = requestAnimationFrame(() => { aiming = 0; aim(); });
 }
 const TURNS = ['deviceorientationabsolute', 'deviceorientation'];
-function stopCompass() { for (const k of TURNS) removeEventListener(k, onTurn); compass.h = null; compass.bad = false; }
 function listenCompass() { for (const k of TURNS) { removeEventListener(k, onTurn); addEventListener(k, onTurn); } }
 /* À appeler pendant un appui : l'iPhone n'affiche sa demande d'autorisation qu'à ce moment-là. */
-function startCompass(asked) {
-  listenCompass(); if (!canAsk()) return;
-  DeviceOrientationEvent.requestPermission().then(r => { if (r === 'granted') { if (nav) listenCompass(); } else if (asked) toast('Boussole refusée. Ferme complètement Balise, rouvre-la, puis accepte l\'accès aux mouvements.'); aim(); }).catch(() => aim());
+async function askCompass(again) {
+  if (!canAsk() || compass.h != null || (compass.asked && !again)) return;
+  compass.asked = true;
+  try {
+    compass.no = await DeviceOrientationEvent.requestPermission() !== 'granted';
+    if (!compass.no) listenCompass(); else if (again) toast('Boussole refusée. Ferme complètement Balise, rouvre-la, puis accepte l\'accès aux mouvements.');
+  } catch { compass.asked = false; }
+  aim();
 }
+listenCompass();
 const ROSE = ['le nord', 'le nord-est', 'l\'est', 'le sud-est', 'le sud', 'le sud-ouest', 'l\'ouest', 'le nord-ouest'], toward = b => ROSE[Math.round(b / 45) % 8];
 /* Compare la direction où l'on regarde (boussole, sinon direction de marche) avec celle du tracé. */
 function aim() {
-  const walk = nav && me ? heading(nav.track, me.ll) : null, dir = compass.h ?? me?.course ?? (walk ? (Math.atan2(walk[0], walk[1]) / rad + 360) % 360 : null);
+  const walk = nav && me ? heading(nav.track, me.ll) : null, dir = compass.h ?? me?.now ?? (walk ? (Math.atan2(walk[0], walk[1]) / rad + 360) % 360 : me?.course ?? null);
   const i = meMark?.getElement()?.querySelector('i'); let st = '';
   if (nav?.dial) {
     const { box, arrow, title, sub, ask } = nav.dial; box.hidden = nav.goal == null; ask.hidden = !(canAsk() && compass.h == null && !compass.bad);
@@ -360,7 +388,8 @@ function aim() {
       sub.textContent = compass.bad ? 'Boussole à calibrer : dessine un 8 avec le téléphone.' : compass.h != null ? `${off ? 'Sentier' : 'Suite du sentier'} vers ${toward(nav.goal)}` : dir != null ? 'D\'après ta marche, sans boussole.' : 'Avance un peu pour orienter la flèche.';
     }
   }
-  if (i) { i.className = dir == null ? 'no' : 'dir-' + st; i.style.transform = `rotate(${dir || 0}deg)`; }
+  if (i) { i.className = dir == null ? 'no' : 'dir-' + st; i.style.transform = `rotate(${(dir || 0) + map.getBearing()}deg)`; }
+  if (headUp && compass.h != null && !map.touchGestures?._gesture && !map._animatingZoom && Math.abs(turn(-compass.h, map.getBearing())) > 1.5) setMapTurn(-compass.h);
 }
 /* Suit le même tracé dans l'autre sens, sans toucher à la rando enregistrée. */
 const flipProf = (p, total) => p && { pr: p.pr.map(q => [total - q[0], q[1], -q[2]]).reverse(), up: p.down, down: p.up };
@@ -379,7 +408,7 @@ const persistNav = () => nav && State.set('nav', { hike: nav.hike, track: nav.tr
 async function startNav(hike, back, old) {
   if (!navigator.geolocation) return toast('Ce navigateur ne donne pas accès au GPS.');
   try { audio ||= new AudioContext(); audio.resume(); } catch { }
-  startCompass(); over.clearLayers(); drawRoute(hike, false);
+  askCompass(); over.clearLayers(); drawRoute(hike, false);
   nav = { hike, back, m: measure(hike.segs), track: old?.track || [], at: old?.at ?? null, t0: old?.t0 || Date.now(), off: 0, since: 0, peak: old?.at ?? null };
   nav.line = L.polyline(nav.track.map(p => p.slice(0, 2)), { color: '#0b62d6', weight: 4, interactive: false }).addTo(over);
   $('#tabs').hidden = true; setSize('nav'); setFollow(true); wake(); startWatch(); persistNav(); navView(); if (me && Date.now() - me.t < 15000) navStep({ latitude: me.ll[0], longitude: me.ll[1], accuracy: me.acc, altitude: me.alt }, me.t);
@@ -388,7 +417,7 @@ function navView() {
   const d = k => h('div', 0, h('dt', 0, k), nav[k] = h('dd', 0, '–')); nav.msg = h('div', { role: 'alert' }, h('p.soft', 0, 'Recherche du signal GPS…'));
   nav.chart = hikeProf(nav.hike) && chart(nav.hike, nav.m);
   const face = h('div.face'); face.innerHTML = '<svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 5 39 41 24 33 9 41Z"/></svg>';
-  const title = h('b'), sub = h('span'), ask = h('button.btn.wide', { hidden: true, style: 'margin-bottom:12px', onclick: () => startCompass(true) }, 'Activer la boussole');
+  const title = h('b'), sub = h('span'), ask = h('button.btn.wide', { hidden: true, style: 'margin-bottom:12px', onclick: () => askCompass(true) }, 'Activer la boussole');
   nav.dial = { box: h('div.dial', { hidden: true }, face, h('div', 0, title, sub)), arrow: face.firstChild, title, sub, ask };
   render(nav.msg, nav.dial.box, ask, h('h2', 0, nav.hike.name), h('dl.big', 0, d('Restant'), d('Montée restante'), d('Parcouru'), d('Temps')),
     h('button.btn.dark.wide', { onclick: stopNav }, 'Terminer'), nav.chart,
@@ -426,7 +455,7 @@ function navStep(c, t) {
 }
 async function stopNav() {
   if (!confirm('Terminer cette rando ?')) return;
-  const n = nav; clearInterval(n.tick); nav = null; stopCompass(); aim(); lock?.release?.().catch(() => { }); setFollow(false); $('#tabs').hidden = false; if (watch != null) { navigator.geolocation.clearWatch(watch); watch = null; }
+  const n = nav; clearInterval(n.tick); nav = null; aim(); lock?.release?.().catch(() => { }); setFollow(false); $('#tabs').hidden = false; if (watch != null) { navigator.geolocation.clearWatch(watch); watch = null; }
   await State.del('nav'); over.clearLayers();
   if (lineLen(n.track) < 100) { toast('Trajet trop court pour être gardé.'); return detail(n.hike, n.back); }
   const zs = n.track.map(p => p[2]), x = { id: 'track-' + n.t0, kind: 'track', name: n.hike.name, segs: [n.track.map(p => p[2] == null ? (zs[0] == null ? [p[0], p[1], undefined, p[3]] : [p[0], p[1], zs.find(z => z != null), p[3]]) : p)], date: n.t0, took: Date.now() - n.t0, kept: true };
@@ -439,5 +468,5 @@ async function stopNav() {
   const old = await State.get('nav').catch(() => null);
   go(navigator.onLine ? 'explore' : 'saved');
   if (old) { startNav(old.hike, () => go('saved'), old); toast('Rando en cours reprise.'); return; }
-  try { if (navigator.onLine && (await navigator.permissions.query({ name: 'geolocation' })).state === 'granted') runSearch(await locate(), 'ta position'); } catch { }
+  try { if ((await navigator.permissions.query({ name: 'geolocation' })).state === 'granted') { const p = await locate(); if (navigator.onLine && !ex.center && !ex.open && !nav && tab === 'explore') runSearch(p, 'ta position'); } } catch { }
 })();
