@@ -58,9 +58,9 @@ function showMe(p) {
   const c = p.coords, ll = [c.latitude, c.longitude]; me = { ll, acc: c.accuracy, alt: c.altitude, t: p.timestamp };
   if (!meMark) { meAcc = L.circle(ll, { radius: 1, weight: 1, color: '#0b62d6', fillOpacity: .1, interactive: false }).addTo(map); meMark = L.marker(ll, { interactive: false, zIndexOffset: 1000, icon: L.divIcon({ className: '', iconSize: [20, 20], html: '<div class="me"><i class="no"></i></div>' }) }).addTo(map); }
   meMark.setLatLng(ll); meAcc.setLatLng(ll).setRadius(c.accuracy);
-  const i = meMark.getElement()?.querySelector('i'); if (i) { i.classList.toggle('no', c.heading == null || isNaN(c.heading) || !(c.speed > .4)); i.style.transform = `rotate(${c.heading || 0}deg)`; }
+  me.course = c.speed > .4 && c.heading >= 0 ? c.heading : null;
   if (follow) map.setView(ll, Math.max(map.getZoom(), 15));
-  if (nav) navStep(c, p.timestamp);
+  if (nav) navStep(c, p.timestamp); aim();
 }
 function startWatch() { if (watch == null) watch = navigator.geolocation.watchPosition(showMe, e => { if (e.code === 1) geoErr(e); }, { enableHighAccuracy: true, maximumAge: 2000 }); }
 function locate() {
@@ -229,7 +229,7 @@ async function detail(hike, back) {
     hike.short && h('p.alert', 0, `Le chemin s'arrête à environ ${km(hike.gap)} du sommet. La fin n'est pas un sentier connu : elle peut demander de l'escalade.`),
     !hike.short && hike.gap > 150 && h('p.soft', 0, `Le chemin s'arrête à environ ${km(hike.gap)} du point indiqué.`),
     fx, ch, h('div.row.block', 0, start, hike.kind !== 'track' && !hike.ar && h('button.btn', { onclick: async () => {
-      hike.segs = flip(hike.segs); if (hike.prof) { const p = hike.prof; hike.prof = { pr: p.pr.map(q => [m.total - q[0], q[1], -q[2]]).reverse(), up: p.down, down: p.up }; }
+      hike.segs = flip(hike.segs); hike.prof = flipProf(hike.prof, m.total);
       if (hike.kept) await Hikes.put(hike); detail(hike, back);
     } }, 'Inverser le sens'), h('button.btn', { onclick: () => exportGPX(hike) }, 'Exporter en GPX')), off,
     hike.desc && h('p.block', 0, hike.desc), hike.url && h('p.block', 0, h('a', { href: hike.url, target: '_blank', rel: 'noopener noreferrer' }, 'Site officiel du sentier')));
@@ -324,6 +324,53 @@ async function addPoint(p) {
 }
 map.on('click', e => { toggleLayers(false); if (tab === 'create' && !nav && view.querySelector('h1')?.textContent === 'Trace ton parcours') addPoint([e.latlng.lat, e.latlng.lng]); });
 
+/* ---------- boussole ---------- */
+const compass = { h: null, bad: false }; let aiming = 0;
+const canAsk = () => typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function';
+function onTurn(e) {
+  let a = null; // iOS donne le cap directement ; ailleurs, seul un angle absolu (repéré sur le nord) est utilisable
+  if (typeof e.webkitCompassHeading === 'number') { compass.bad = e.webkitCompassAccuracy < 0; if (!compass.bad) a = e.webkitCompassHeading; }
+  else if (e.absolute && e.alpha != null) a = 360 - e.alpha;
+  if (a == null) return;
+  a += screen.orientation?.angle ?? window.orientation ?? 0; // téléphone tenu en largeur
+  compass.h = compass.h == null ? (a + 360) % 360 : (compass.h + turn(compass.h, a) * .25 + 360) % 360;
+  if (!aiming) aiming = requestAnimationFrame(() => { aiming = 0; aim(); });
+}
+const TURNS = ['deviceorientationabsolute', 'deviceorientation'];
+function stopCompass() { for (const k of TURNS) removeEventListener(k, onTurn); compass.h = null; compass.bad = false; }
+function listenCompass() { for (const k of TURNS) { removeEventListener(k, onTurn); addEventListener(k, onTurn); } }
+/* À appeler pendant un appui : l'iPhone n'affiche sa demande d'autorisation qu'à ce moment-là. */
+function startCompass(asked) {
+  listenCompass(); if (!canAsk()) return;
+  DeviceOrientationEvent.requestPermission().then(r => { if (r === 'granted') { if (nav) listenCompass(); } else if (asked) toast('Boussole refusée. Ferme complètement Balise, rouvre-la, puis accepte l\'accès aux mouvements.'); aim(); }).catch(() => aim());
+}
+const ROSE = ['le nord', 'le nord-est', 'l\'est', 'le sud-est', 'le sud', 'le sud-ouest', 'l\'ouest', 'le nord-ouest'], toward = b => ROSE[Math.round(b / 45) % 8];
+/* Compare la direction où l'on regarde (boussole, sinon direction de marche) avec celle du tracé. */
+function aim() {
+  const walk = nav && me ? heading(nav.track, me.ll) : null, dir = compass.h ?? me?.course ?? (walk ? (Math.atan2(walk[0], walk[1]) / rad + 360) % 360 : null);
+  const i = meMark?.getElement()?.querySelector('i'); let st = '';
+  if (nav?.dial) {
+    const { box, arrow, title, sub, ask } = nav.dial; box.hidden = nav.goal == null; ask.hidden = !(canAsk() && compass.h == null && !compass.bad);
+    if (nav.goal != null) {
+      const rel = dir == null ? null : turn(dir, nav.goal), w = Math.abs(rel), was = nav.side, k = (s, lim) => lim + (was === s ? 8 : 0); // marge : évite que le texte clignote
+      const side = nav.side = rel == null ? '' : w <= k('ok', 35) ? 'ok' : w <= (was === 'bad' ? 112 : 120) ? 'turn' : 'bad'; st = side;
+      box.className = 'dial dir-' + side; arrow.style.transform = `rotate(${rel ?? nav.goal}deg)`;
+      const off = nav.off > 1, right = rel > 0 ? 'droite' : 'gauche';
+      title.textContent = side === 'ok' ? off ? 'Le sentier est devant toi' : nav.wrong ? 'C\'est par là, tout droit' : 'Bon sens, tout droit' : side === 'turn' ? 'Tourne à ' + right : side === 'bad' ? 'Mauvais sens, demi-tour' : 'Va vers ' + toward(nav.goal);
+      sub.textContent = compass.bad ? 'Boussole à calibrer : dessine un 8 avec le téléphone.' : compass.h != null ? `${off ? 'Sentier' : 'Suite du sentier'} vers ${toward(nav.goal)}` : dir != null ? 'D\'après ta marche, sans boussole.' : 'Avance un peu pour orienter la flèche.';
+    }
+  }
+  if (i) { i.className = dir == null ? 'no' : 'dir-' + st; i.style.transform = `rotate(${dir || 0}deg)`; }
+}
+/* Suit le même tracé dans l'autre sens, sans toucher à la rando enregistrée. */
+const flipProf = (p, total) => p && { pr: p.pr.map(q => [total - q[0], q[1], -q[2]]).reverse(), up: p.down, down: p.up };
+function turnBack() {
+  const t = nav.m.total; nav.hike = { ...nav.hike, segs: flip(nav.hike.segs), prof: flipProf(nav.hike.prof, t) }; nav.m = measure(nav.hike.segs);
+  nav.at = nav.peak = t - nav.at; nav.wrong = false; drawRoute(nav.hike, false);
+  const c = hikeProf(nav.hike) ? chart(nav.hike, nav.m) : null; if (nav.chart && c) nav.chart.replaceWith(c); nav.chart = c;
+  persistNav(); navStep({ latitude: me.ll[0], longitude: me.ll[1], accuracy: me.acc, altitude: me.alt }, me.t); aim();
+}
+
 /* ---------- suivi GPS ---------- */
 let lock = null; async function wake() { try { if (nav && document.visibilityState === 'visible') lock = await navigator.wakeLock?.request('screen'); } catch { } }
 document.addEventListener('visibilitychange', () => { if (nav) { wake(); persistNav(); } });
@@ -332,15 +379,18 @@ const persistNav = () => nav && State.set('nav', { hike: nav.hike, track: nav.tr
 async function startNav(hike, back, old) {
   if (!navigator.geolocation) return toast('Ce navigateur ne donne pas accès au GPS.');
   try { audio ||= new AudioContext(); audio.resume(); } catch { }
-  over.clearLayers(); drawRoute(hike, false);
-  nav = { hike, back, m: measure(hike.segs), track: old?.track || [], at: old?.at ?? null, t0: old?.t0 || Date.now(), off: 0, since: 0 };
+  startCompass(); over.clearLayers(); drawRoute(hike, false);
+  nav = { hike, back, m: measure(hike.segs), track: old?.track || [], at: old?.at ?? null, t0: old?.t0 || Date.now(), off: 0, since: 0, peak: old?.at ?? null };
   nav.line = L.polyline(nav.track.map(p => p.slice(0, 2)), { color: '#0b62d6', weight: 4, interactive: false }).addTo(over);
   $('#tabs').hidden = true; setSize('nav'); setFollow(true); wake(); startWatch(); persistNav(); navView(); if (me && Date.now() - me.t < 15000) navStep({ latitude: me.ll[0], longitude: me.ll[1], accuracy: me.acc, altitude: me.alt }, me.t);
 }
 function navView() {
   const d = k => h('div', 0, h('dt', 0, k), nav[k] = h('dd', 0, '–')); nav.msg = h('div', { role: 'alert' }, h('p.soft', 0, 'Recherche du signal GPS…'));
   nav.chart = hikeProf(nav.hike) && chart(nav.hike, nav.m);
-  render(nav.msg, h('h2', 0, nav.hike.name), h('dl.big', 0, d('Restant'), d('Montée restante'), d('Parcouru'), d('Temps')),
+  const face = h('div.face'); face.innerHTML = '<svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 5 39 41 24 33 9 41Z"/></svg>';
+  const title = h('b'), sub = h('span'), ask = h('button.btn.wide', { hidden: true, style: 'margin-bottom:12px', onclick: () => startCompass(true) }, 'Activer la boussole');
+  nav.dial = { box: h('div.dial', { hidden: true }, face, h('div', 0, title, sub)), arrow: face.firstChild, title, sub, ask };
+  render(nav.msg, nav.dial.box, ask, h('h2', 0, nav.hike.name), h('dl.big', 0, d('Restant'), d('Montée restante'), d('Parcouru'), d('Temps')),
     h('button.btn.dark.wide', { onclick: stopNav }, 'Terminer'), nav.chart,
     h('p.soft.block', 0, 'Garde l\'écran allumé : un navigateur coupe le GPS quand le téléphone est verrouillé. Une batterie externe est utile.'));
   nav.tick = setInterval(() => { nav.Temps.textContent = dur((Date.now() - nav.t0) / 3600000); }, 5000); nav.Temps.textContent = dur((Date.now() - nav.t0) / 3600000);
@@ -359,16 +409,24 @@ function navStep(c, t) {
   if (r.off > 50 + c.accuracy * .5) {
     nav.off++; if (nav.off < 2) return;
     if (Date.now() - nav.since > 30000) { beep(); nav.since = Date.now(); }
-    const a = pointAt(nav.m, r.at), br = (Math.atan2((a[1] - p[1]) * Math.cos(p[0] * rad), a[0] - p[0]) / rad + 360) % 360;
-    return say(`Tu es à ${km(r.off)} du sentier. Il est vers ${['le nord', 'le nord-est', 'l\'est', 'le sud-est', 'le sud', 'le sud-ouest', 'l\'ouest', 'le nord-ouest'][Math.round(br / 45) % 8]}.`, 'p.alert');
+    nav.goal = bearing(p, pointAt(nav.m, r.at));
+    return say(`Tu es à ${km(r.off)} du sentier. Il est vers ${toward(nav.goal)}.`, 'p.alert');
   }
   nav.off = 0; nav.since = 0; nav.at = r.at; const left = nav.m.total - r.at;
   nav.Restant.textContent = km(left); if (hikeProf(nav.hike)) nav['Montée restante'].textContent = '+' + fr(climbPr(nav.hike.prof.pr.filter(q => q[0] >= r.at)).up) + ' m';
-  nav.chart && nav.chart.at(r.at); say(left < 40 ? 'Arrivée !' : 'Tu es sur le sentier.', 'p.ok');
+  nav.chart && nav.chart.at(r.at);
+  if (left < 40) { nav.goal = null; nav.wrong = false; return say('Arrivée !', 'p.ok'); }
+  nav.goal = routeBearing(nav.m, p, r.at);
+  // On recule sur le tracé : `peak` est le point le plus avancé, puis le plus reculé une fois l'alerte donnée.
+  if (nav.peak == null) nav.peak = r.at;
+  if (!nav.wrong) { nav.peak = Math.max(nav.peak, r.at); if (nav.peak - r.at > Math.max(40, c.accuracy * 1.5)) { nav.wrong = true; nav.peak = r.at; beep(); } }
+  else { nav.peak = Math.min(nav.peak, r.at); if (r.at - nav.peak > 20) { nav.wrong = false; nav.peak = r.at; } }
+  if (!nav.wrong) return nav.msg.replaceChildren();
+  if (!nav.msg.querySelector('button')) nav.msg.replaceChildren(h('p.alert', 0, 'Tu marches dans le mauvais sens du tracé.'), h('button.btn.wide', { style: 'margin-bottom:10px', onclick: turnBack }, 'Suivre dans l\'autre sens'));
 }
 async function stopNav() {
   if (!confirm('Terminer cette rando ?')) return;
-  const n = nav; clearInterval(n.tick); nav = null; lock?.release?.().catch(() => { }); setFollow(false); $('#tabs').hidden = false; if (watch != null) { navigator.geolocation.clearWatch(watch); watch = null; }
+  const n = nav; clearInterval(n.tick); nav = null; stopCompass(); aim(); lock?.release?.().catch(() => { }); setFollow(false); $('#tabs').hidden = false; if (watch != null) { navigator.geolocation.clearWatch(watch); watch = null; }
   await State.del('nav'); over.clearLayers();
   if (lineLen(n.track) < 100) { toast('Trajet trop court pour être gardé.'); return detail(n.hike, n.back); }
   const zs = n.track.map(p => p[2]), x = { id: 'track-' + n.t0, kind: 'track', name: n.hike.name, segs: [n.track.map(p => p[2] == null ? (zs[0] == null ? [p[0], p[1], undefined, p[3]] : [p[0], p[1], zs.find(z => z != null), p[3]]) : p)], date: n.t0, took: Date.now() - n.t0, kept: true };

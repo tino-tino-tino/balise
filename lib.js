@@ -39,6 +39,15 @@ function pointAt(m, d) {
   const a = m.pts[lo - 1], b = m.pts[lo], l = m.cum[lo] - m.cum[lo - 1], t = l ? (d - m.cum[lo - 1]) / l : 0;
   return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 }
+/* Cap de a vers b, en degrés depuis le nord. */
+const bearing = (a, b) => (Math.atan2((b[1] - a[1]) * Math.cos(a[0] * rad), b[0] - a[0]) / rad + 360) % 360;
+/* Écart signé entre deux caps, de -180 (gauche) à 180 (droite). */
+const turn = (from, to) => ((to - from) % 360 + 540) % 360 - 180;
+/* Cap à suivre depuis p : vise le tracé un peu plus loin ; dans un lacet serré, prend la direction du tracé. */
+function routeBearing(m, p, at, ahead = 30) {
+  const end = Math.min(m.total, at + ahead), g = pointAt(m, end);
+  return dist(p, g) >= 12 ? bearing(p, g) : bearing(pointAt(m, Math.max(0, Math.min(at, m.total - 15))), pointAt(m, Math.min(m.total, at + 15)));
+}
 /* Sens de marche : direction depuis le dernier point du trajet situé à 15 m ou plus. */
 function heading(track, p) {
   for (let i = track.length - 1; i >= 0 && i > track.length - 40; i--) {
