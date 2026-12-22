@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Balise – randonnées gratuites, même sans réseau</title>
+<meta name="description" content="Sentiers balisés autour de vous, suivi GPS et cartes téléchargeables.">
+<meta name="theme-color" content="#1b1f1e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Balise">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="map" aria-label="Carte"></main>
+<div id="mapui">
+  <button id="btn-area" class="pill" hidden>Chercher dans cette zone</button>
+  <div class="stack">
+    <button id="btn-layers" class="round" aria-label="Changer le fond de carte" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M12 3 2.5 8.5 12 14l9.5-5.5zM3 13l9 5.2L21 13"/></svg></button>
+    <button id="btn-locate" class="round" aria-label="Me localiser"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></button>
+  </div>
+  <div id="layers" hidden></div>
+</div>
+<section id="panel">
+  <button id="grip" aria-label="Agrandir ou réduire le panneau"><i></i></button>
+  <nav id="tabs">
+    <button data-tab="explore">Explorer</button>
+    <button data-tab="create">Créer</button>
+    <button data-tab="saved">Mes randos</button>
+  </nav>
+  <p id="offline" hidden>Pas de réseau : seules tes randos téléchargées sont disponibles.</p>
+  <div id="view"></div>
+</section>
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="file" accept=".gpx,application/gpx+xml,application/octet-stream" hidden>
+<script src="vendor/leaflet.js"></script>
+<script src="lib.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
