@@ -47,6 +47,10 @@ function drawRoute(hike, fit = true) {
   }
   L.polyline(ll, { color: '#fff', weight: 9, opacity: .9, interactive: false }).addTo(sel);
   L.polyline(ll, { color: '#d6005c', weight: 5, interactive: false }).addTo(sel);
+  const t = turnIndex(hike);
+  if (hike.shape === 'boucle' && t != null) L.polyline(hike.rev ? ll[0].slice(0, t + 1) : ll[0].slice(t), { color: '#0b62d6', weight: 5, interactive: false }).addTo(sel);
+  const last = ll[ll.length - 1], end = t != null ? ll[0][t] : last[last.length - 1];
+  if (dist(end, ll[0][0]) > 150) L.circleMarker(end, { radius: 7, color: '#fff', weight: 3, fillColor: '#d6005c', fillOpacity: 1 }).bindTooltip('Arrivée').addTo(sel);
   const a = ll[0][0]; L.circleMarker(a, { radius: 7, color: '#fff', weight: 3, fillColor: '#1b1f1e', fillOpacity: 1 }).bindTooltip('Départ').addTo(sel);
   if (fit) release(), map.fitBounds(L.latLngBounds(ll.flat()), { padding: [30, 30] });
 }
@@ -123,6 +127,7 @@ async function runSearch(center, label, quiet) {
   catch (e) { if (no !== ex.no) return; ex.err = navigator.onLine ? 'Le serveur des sentiers ne répond pas. Réessaie dans un instant.' : 'La recherche a besoin d\'Internet. Tes randos téléchargées sont dans « Mes randos ».'; }
   ex.busy = false; if (tab === 'explore' && !ex.open) explore(true);
 }
+const wayInfo = w => `${w.sac === null ? 'Difficulté inconnue, ' : w.sac > 3 ? `Haute montagne (T${w.sac}), ` : ''}${w.short ? 'S\'arrête sous le sommet, ' : ''}+${fr(w.up)} m, ${dur(hikeTime(w.len, w.up, w.down))} aller-retour`;
 const passes = r => { if (!ex.len) return true; const [a, b] = ex.len.split('-').map(Number); return r.cut ? b >= 999 : r.len >= a * 1000 && r.len < b * 1000; };
 function explore(keep) {
   const top = keep ? view.scrollTop : 0, typed = keep ? view.querySelector('input[type=search]')?.value : ''; ex.open = false; trails.clearLayers();
@@ -196,14 +201,17 @@ async function openDest(d, from) {
   const no = viewNo, open = async w => { over.clearLayers(); detail(await Hikes.get(w.id) || w, again); };
   L.circleMarker(d.p, { radius: 8, color: '#fff', weight: 3, fillColor: '#1b1f1e', fillOpacity: 1 }).bindTooltip(h('span', 0, d.name), { permanent: true, direction: 'top', offset: [0, -8] }).addTo(sel);
   release(); map.setView(d.p, 13); autoBase(d.p);
-  const draw = (l, done, doing = 'Calcul des autres départs…') => {
+  const draw = (l, done, doing = 'Calcul des itinéraires…') => {
     if (no !== viewNo) return; over.clearLayers();
     const own = mine.get(key) || [], top = [...own, ...l.filter(x => !own.some(y => y.id === x.id))];
     box.replaceChildren(h('ul.list', 0, top.map(w => {
       const line = L.polyline(w.segs[0].slice(0, Math.ceil(w.segs[0].length / 2)).map(p => [p[0], p[1]]), { color: '#6d1f9c', weight: 4, opacity: .8 }).on('click', () => open(w)).bindTooltip(h('span', 0, 'Depuis ' + w.from), { sticky: true }).addTo(over);
       const hi = on => () => { line.setStyle(on ? { color: '#d6005c', weight: 6, opacity: 1 } : { color: '#6d1f9c', weight: 4, opacity: .8 }); if (on) line.bringToFront(); };
-      return h('li', 0, h('button', { style: 'grid-template-columns:1fr auto', onclick: () => open(w), onmouseenter: hi(true), onmouseleave: hi(false) }, h('span', 0, h('b', 0, 'Depuis ' + w.from), h('small', 0, `${w.sac === null ? 'Difficulté inconnue, ' : w.sac > 3 ? `Haute montagne (T${w.sac}), ` : ''}${w.short ? 'S\'arrête sous le sommet, ' : ''}+${fr(w.up)} m, ${dur(hikeTime(w.len, w.up, w.down))} aller-retour`)), h('span.km', 0, km(w.len))));
-    })), done ? l.more ? '' : h('button.btn.wide', { onclick: async e => {
+      return h('li', 0, h('button', { style: 'grid-template-columns:1fr auto', onclick: () => open(w), onmouseenter: hi(true), onmouseleave: hi(false) }, h('span', 0, h('b', 0, 'Depuis ' + w.from), h('small', 0, wayInfo(w))), h('span.km', 0, km(w.len))));
+    }), (l.starts || []).filter(s => s.state === 'calcul' || s.state === 'raté').map(s => h('li', 0, h('button', { style: 'grid-template-columns:1fr', disabled: s.state === 'calcul', onclick: async () => {
+      s.state = 'calcul'; draw(l, done, doing); // un départ dont le calcul a échoué reste visible et se relance
+      try { const w = await wayTo(d, s); s.state = w ? 'ok' : 'loin'; if (w) { l.push(w); l.sort((x, y) => x.cost - y.cost); } } catch { s.state = 'raté'; } draw(l, done, doing);
+    } }, h('span', 0, h('b', 0, 'Depuis ' + s.name), h('small', 0, s.state === 'raté' ? 'Calcul raté. Touche pour réessayer.' : `À ${km(s.d)} à vol d'oiseau, calcul en cours…`)))))), done ? l.more ? '' : h('button.btn.wide', { onclick: async e => {
       e.currentTarget.disabled = true; draw(l, false, 'Recherche de variantes…');
       const r = await variants(d, l, x => draw(x, false, 'Recherche de variantes…')); r.more = true; found.set(key, r); if (no !== viewNo) return;
       draw(r, true); if (r.length === l.length) toast('Pas d\'autre chemin vraiment différent.');
@@ -258,16 +266,23 @@ async function detail(hike, back) {
   map.removeLayer(trails); over.clearLayers(); drawRoute(hike); if (document.body.dataset.size !== 'full') setSize('half');
   const m = measure(hike.segs), loop = m.total > 500 && dist(m.pts[0], m.pts[m.pts.length - 1]) < 150;
   const fx = h('div', 0, facts(hike, m)), ch = h('div'), off = h('div.block'), type = h('p.soft');
-  const describe = () => type.textContent = [hike.kind === 'track' ? 'Rando enregistrée le ' + new Date(hike.date).toLocaleDateString('fr-FR') : hike.ar ? 'Aller-retour' : loop ? 'Boucle' : 'Le départ et l\'arrivée sont différents', hike.prof && hike.kind !== 'track' && `effort ${effort(m.total, hike.prof.up, hike.prof.down).toLowerCase()} (estimé)`].filter(Boolean).join(', ');
+  const describe = () => type.textContent = [hike.kind === 'track' ? 'Rando enregistrée le ' + new Date(hike.date).toLocaleDateString('fr-FR') : hike.shape ? { ar: 'Aller-retour par le même chemin', boucle: 'Boucle : retour par un autre chemin', aller: 'Aller seul', retour: 'Retour seul' }[hike.shape] : hike.ar ? 'Aller-retour par le même chemin' : loop ? 'Boucle' : 'Le départ et l\'arrivée sont différents', hike.prof && hike.kind !== 'track' && `effort ${effort(m.total, hike.prof.up, hike.prof.down).toLowerCase()} (estimé)`].filter(Boolean).join(', ');
   describe();
+  const canShape = hike.kind !== 'track' && hike.segs.length === 1 && (hike.ar || hike.base || !loop);
+  const shapes = canShape && h('div.chips', { role: 'group', 'aria-label': 'Aller et retour' }, Object.entries(SHAPES).map(([k, t]) => h('button', { 'aria-pressed': String(shapeOf(hike) === k), onclick: async e => {
+    if (shapeOf(hike) === k) return; const no = viewNo, b = e.currentTarget; for (const x of shapes.children) x.disabled = true; if (k === 'boucle') b.textContent = 'Recherche d\'un autre retour…';
+    const id = hike.firstShape === k ? hike.base : (hike.base || hike.id) + '~' + k, x = await Hikes.get(id) || await reshape(hike, k).catch(() => null); if (no !== viewNo) return;
+    if (x) return detail(x, back);
+    for (const x of shapes.children) x.disabled = false; b.textContent = t; toast(navigator.onLine ? 'Pas d\'autre chemin de retour trouvé ici.' : 'Il faut Internet pour chercher un autre chemin de retour.');
+  } }, t)));
   const start = hike.kind !== 'track' && h('button.btn.main.grow', { onclick: () => startNav(hike, back) }, 'Démarrer');
-  render(h('button.back', { onclick: back }, '← Retour'), h('h1', 0, hike.name), type,
+  render(h('button.back', { onclick: back }, '← Retour'), h('h1', 0, hike.name), type, shapes, hike.shape === 'boucle' && h('p.soft', 0, 'Aller en rose, retour en bleu.'),
     hike.segs.length > 1 && hike.kind === 'osm' && h('p.warn', 0, `Le tracé compte ${hike.segs.length} morceaux séparés dans OpenStreetMap (variantes ou trous). Vérifie-le sur la carte.`),
     hike.kind === 'calc' && h(hike.sac > 3 || hike.sac === null ? 'p.alert' : 'p.warn', 0, hike.sac === null ? 'Difficulté inconnue : ce tracé peut comporter des passages de haute montagne. Renseigne-toi avant de partir.' : hike.sac > 3 ? `Passages de haute montagne (cotation T${hike.sac}) : expérience et équipement nécessaires.` : `Tracé calculé, pas un circuit officiel. ${hike.sac === 3 ? 'Il comporte des passages exigeants (T3). ' : ''}Vérifie le balisage, la météo et l'enneigement.`),
     hike.short && h('p.alert', 0, `Le chemin s'arrête à environ ${km(hike.gap)} du sommet. La fin n'est pas un sentier connu : elle peut demander de l'escalade.`),
     !hike.short && hike.gap > 150 && h('p.soft', 0, `Le chemin s'arrête à environ ${km(hike.gap)} du point indiqué.`),
-    fx, ch, h('div.row.block', 0, start, hike.kind !== 'track' && !hike.ar && h('button.btn', { onclick: async () => {
-      hike.segs = flip(hike.segs); hike.prof = flipProf(hike.prof, m.total);
+    fx, ch, h('div.row.block', 0, start, hike.kind !== 'track' && (!canShape || hike.shape === 'boucle') && h('button.btn', { onclick: async () => {
+      Object.assign(hike, reversed(hike, m.total));
       if (hike.kept) await Hikes.put(hike); detail(hike, back);
     } }, 'Inverser le sens'), h('button.btn', { onclick: () => exportGPX(hike) }, 'Exporter en GPX')), off,
     hike.desc && h('p.block', 0, hike.desc), hike.url && h('p.block', 0, h('a', { href: hike.url, target: '_blank', rel: 'noopener noreferrer' }, 'Site officiel du sentier')));
@@ -407,9 +422,10 @@ function aim() {
   if (headUp && compass.h != null && !map.touchGestures?._gesture && !map._animatingZoom && Math.abs(turn(-compass.h, map.getBearing())) > 1.5) setMapTurn(-compass.h);
 }
 /* Suit le même tracé dans l'autre sens, sans toucher à la rando enregistrée. */
-const flipProf = (p, total) => p && { pr: p.pr.map(q => [total - q[0], q[1], -q[2]]).reverse(), up: p.down, down: p.up };
+const setTurn = () => { const i = turnIndex(nav.hike); nav.turnAt = i == null ? null : nav.m.cum[i]; nav.dest = nav.hike.kind === 'calc' ? (nav.hike.title || nav.hike.name).split(' depuis ')[0] : 'bout du sentier'; };
 function turnBack() {
-  const t = nav.m.total; nav.hike = { ...nav.hike, segs: flip(nav.hike.segs), prof: flipProf(nav.hike.prof, t) }; nav.m = measure(nav.hike.segs);
+  if (nav.at == null || !me) return toast('Attends d\'être localisé sur le sentier.');
+  const t = nav.m.total; nav.hike = reversed(nav.hike, t); nav.m = measure(nav.hike.segs); nav.home = !nav.home; setTurn();
   nav.at = nav.peak = t - nav.at; nav.wrong = false; drawRoute(nav.hike, false);
   const c = hikeProf(nav.hike) ? chart(nav.hike, nav.m) : null; if (nav.chart && c) nav.chart.replaceWith(c); nav.chart = c;
   persistNav(); navStep({ latitude: me.ll[0], longitude: me.ll[1], accuracy: me.acc, altitude: me.alt }, me.t); aim();
@@ -419,12 +435,12 @@ function turnBack() {
 let lock = null; async function wake() { try { if (nav && document.visibilityState === 'visible') lock = await navigator.wakeLock?.request('screen'); } catch { } }
 document.addEventListener('visibilitychange', () => { if (nav) { wake(); persistNav(); } });
 let audio; function beep() { try { navigator.vibrate?.([300, 150, 300]); const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = 880; g.gain.value = .2; o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + .4); } catch { } }
-const persistNav = () => nav && State.set('nav', { hike: nav.hike, track: nav.track, at: nav.at, t0: nav.t0 });
+const persistNav = () => nav && State.set('nav', { hike: nav.hike, track: nav.track, at: nav.at, t0: nav.t0, home: nav.home });
 async function startNav(hike, back, old) {
   if (!navigator.geolocation) return toast('Ce navigateur ne donne pas accès au GPS.');
   try { audio ||= new AudioContext(); audio.resume(); } catch { }
   askCompass(); over.clearLayers(); drawRoute(hike, false);
-  nav = { hike, back, m: measure(hike.segs), track: old?.track || [], at: old?.at ?? null, t0: old?.t0 || Date.now(), off: 0, since: 0, peak: old?.at ?? null };
+  nav = { hike, back, m: measure(hike.segs), track: old?.track || [], at: old?.at ?? null, t0: old?.t0 || Date.now(), off: 0, since: 0, peak: old?.at ?? null, home: old?.home || false }; setTurn();
   nav.line = L.polyline(nav.track.map(p => p.slice(0, 2)), { color: '#0b62d6', weight: 4, interactive: false }).addTo(over);
   $('#tabs').hidden = true; setSize('nav'); setFollow(true); wake(); startWatch(); persistNav(); navView(); if (me && Date.now() - me.t < 15000) navStep({ latitude: me.ll[0], longitude: me.ll[1], accuracy: me.acc, altitude: me.alt }, me.t);
 }
@@ -434,8 +450,9 @@ function navView() {
   const face = h('div.face'); face.innerHTML = '<svg viewBox="0 0 48 48" aria-hidden="true"><path d="M24 5 39 41 24 33 9 41Z"/></svg>';
   const title = h('b'), sub = h('span'), ask = h('button.btn.wide', { hidden: true, style: 'margin-bottom:12px', onclick: () => askCompass(true) }, 'Activer la boussole');
   nav.dial = { box: h('div.dial', { hidden: true }, face, h('div', 0, title, sub)), arrow: face.firstChild, title, sub, ask };
-  render(nav.msg, nav.dial.box, ask, h('h2', 0, nav.hike.name), h('dl.big', 0, d('Restant'), d('Montée restante'), d('Parcouru'), d('Temps')),
-    h('button.btn.dark.wide', { onclick: stopNav }, 'Terminer'), nav.chart,
+  nav.leg = h('p.leg', { hidden: true }); nav.back = h('button.btn.wide', { style: 'margin-bottom:10px', onclick: turnBack }, 'Rentrer au départ');
+  render(nav.msg, nav.dial.box, ask, nav.leg, h('h2', 0, nav.hike.name), h('dl.big', 0, d('Restant'), d('Montée restante'), d('Parcouru'), d('Temps')),
+    nav.back, h('button.btn.dark.wide', { onclick: stopNav }, 'Terminer'), nav.chart,
     h('p.soft.block', 0, 'Garde l\'écran allumé : un navigateur coupe le GPS quand le téléphone est verrouillé. Une batterie externe est utile.'));
   nav.tick = setInterval(() => { nav.Temps.textContent = dur((Date.now() - nav.t0) / 3600000); }, 5000); nav.Temps.textContent = dur((Date.now() - nav.t0) / 3600000);
   nav.Parcouru.textContent = km(lineLen(nav.track));
@@ -459,7 +476,10 @@ function navStep(c, t) {
   nav.off = 0; nav.since = 0; nav.at = r.at; const left = nav.m.total - r.at;
   nav.Restant.textContent = km(left); if (hikeProf(nav.hike)) nav['Montée restante'].textContent = '+' + fr(climbPr(nav.hike.prof.pr.filter(q => q[0] >= r.at)).up) + ' m';
   nav.chart && nav.chart.at(r.at);
-  if (left < 40) { nav.goal = null; nav.wrong = false; return say('Arrivée !', 'p.ok'); }
+  const T = nav.turnAt, coming = T != null ? r.at > T : nav.home || nav.hike.shape === 'retour'; // sur le chemin du retour ?
+  nav.leg.hidden = left < 40; nav.leg.textContent = T != null && Math.abs(r.at - T) < 30 ? `${nav.dest} : tu y es. Le retour commence ici.` : coming ? `Retour : ${km(left)} jusqu'au départ` : `Aller : ${km((T ?? nav.m.total) - r.at)} jusqu'à l'arrivée (${nav.dest})`;
+  nav.back.textContent = coming ? 'Repartir dans l\'autre sens' : 'Rentrer au départ'; nav.back.classList.toggle('main', left < 40 && !coming);
+  if (left < 40) { nav.goal = null; nav.wrong = false; return say(coming || T != null ? 'Arrivée !' : 'Arrivée ! Touche « Rentrer au départ » pour suivre le retour.', 'p.ok'); }
   nav.goal = routeBearing(nav.m, p, r.at);
   // On recule sur le tracé : `peak` est le point le plus avancé, puis le plus reculé une fois l'alerte donnée.
   if (nav.peak == null) nav.peak = r.at;

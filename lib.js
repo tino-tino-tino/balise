@@ -177,8 +177,8 @@ async function profile(h) {
   let j = 0; const pr = ds.map((d, i) => { while (j < m.cum.length - 1 && m.cum[j] < d) j++; return [d, Math.round(z[i]), m.seg[j]]; });
   return { pr, ...climbPr(pr) };
 }
-async function routeOnPaths(a, b, full, prof = 'hiking-mountain', alt = 0) {
-  const g = await getJSON(`https://brouter.de/brouter?lonlats=${a[1].toFixed(6)},${a[0].toFixed(6)}|${b[1].toFixed(6)},${b[0].toFixed(6)}&profile=${prof}&alternativeidx=${alt}&format=geojson`);
+async function routeOnPaths(a, b, full, prof = 'hiking-mountain', alt = 0, avoid = '') {
+  const g = await getJSON(`https://brouter.de/brouter?lonlats=${a[1].toFixed(6)},${a[0].toFixed(6)}|${b[1].toFixed(6)},${b[0].toFixed(6)}&profile=${prof}&alternativeidx=${alt}&format=geojson${avoid && '&nogos=' + avoid}`);
   const l = g.features[0].geometry.coordinates.map(c => [c[1], c[0], c[2]]);
   if (l.length < 2) throw new Error('trop court');
   return full ? { l, sac: hardest(g.features[0].properties.messages) } : l;
@@ -226,7 +226,7 @@ async function ign(type, filter, c, radius) {
     let g = f.geometry.coordinates; while (Array.isArray(g[0]) && Array.isArray(g[0][0])) g = g[0];
     if (!Array.isArray(g[0])) g = [g];
     const n = g.length, p = [g.reduce((t, q) => t + q[1], 0) / n, g.reduce((t, q) => t + q[0], 0) / n], name = f.properties.toponyme || '';
-    return { name: name.charAt(0).toUpperCase() + name.slice(1), nature: f.properties.nature, detail: f.properties.nature_detaillee || '', p, d: dist(p, c) };
+    return { name: name.charAt(0).toUpperCase() + name.slice(1), nature: f.properties.nature, detail: f.properties.nature_detaillee || '', weight: +f.properties.importance || 5, p, d: dist(p, c) };
   }).filter(x => x.d <= radius);
 }
 const around = (q, c, radius) => {
@@ -249,7 +249,7 @@ async function destinations(center, radius) {
 const within = (ms, p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('trop lent')), ms))]);
 async function trailheads(p, R0 = 9000) {
   const bad = /priv|crèche|école|client|résident|hôpital|mairie/i, none = () => [];
-  const [park, osm, lieux, hab] = await Promise.all([ign('equipement_de_transport', "nature='Parking'", p, R0).catch(none), within(6000, around('parking', p, R0)).catch(none), ign('lieu_dit_non_habite', "nature='Lieu-dit non habité'", p, R0).catch(none), ign('zone_d_habitation', 'toponyme IS NOT NULL', p, R0).catch(none)]);
+  const [park, osm, lieux, hab, cols] = await Promise.all([ign('equipement_de_transport', "nature='Parking'", p, R0).catch(none), within(6000, around('parking', p, R0)).catch(none), ign('lieu_dit_non_habite', "nature='Lieu-dit non habité'", p, R0).catch(none), ign('zone_d_habitation', 'toponyme IS NOT NULL', p, R0).catch(none), ign('detail_orographique', "nature='Col' AND toponyme IS NOT NULL", p, R0).catch(none)]);
   let all = [...park, ...osm].filter(x => !bad.test(x.name));
   for (const q of ['village', 'station']) if (all.length < 3) all.push(...(await around(q, p, R0).catch(none)).filter(x => !bad.test(x.name)));
   if (all.length < 3 && R0 < 14000) return trailheads(p, 14000);
@@ -258,12 +258,12 @@ async function trailheads(p, R0 = 9000) {
   const worth = x => (x.name ? 2 : 0) + (/touristique/i.test(x.detail) ? 1 : 0), lots = [];
   for (const x of all.sort((a, b) => worth(b) - worth(a) || a.d - b.d)) if (!lots.some(y => dist(x.p, y.p) < 350)) lots.push(x);
   const near = lots.sort((a, b) => a.d - b.d).slice(0, 120), z = await within(8000, altitudes([p, ...near.map(x => x.p)])).catch(() => null);
-  near.forEach((x, i) => { x.z = z && z[i + 1]; x.guess = x.d * 1.4 + (z ? Math.abs(z[0] - x.z) * 8 : 0) - (worth(x) ? 600 : 0); x.side = Math.floor(bearing(p, x.p) / 45); });
+  near.forEach((x, i) => { x.z = z && z[i + 1]; x.guess = x.d * 2.2 + (z ? Math.abs(z[0] - x.z) * 4 : 0) - (worth(x) ? 600 : 0); x.side = Math.floor(bearing(p, x.p) / 45); });
   const kept = []; near.sort((a, b) => a.guess - b.guess);
   for (const max of [2, 99]) for (const x of near) if (kept.length < 10 && !kept.some(y => dist(x.p, y.p) < 600) && kept.filter(y => y.side === x.side).length < max) kept.push(x);
-  const names = [...hab.map(x => [x, .6]), ...lieux.map(x => [x, 1])].filter(x => x[0].name); // un hameau parle plus qu'un lieu-dit
+  const names = [...hab, ...lieux, ...cols.filter(x => x.weight < 4)].filter(x => x.name && x.nature !== 'Bois' && x.nature !== 'Ruines');
   for (const x of kept) {
-    const n = x.name ? null : names.map(([y, k]) => [dist(y.p, x.p), k, y.name]).filter(y => y[0] < 1500).sort((a, b) => a[0] * a[1] - b[0] * b[1])[0];
+    const n = x.name ? null : names.map(y => [dist(y.p, x.p), y.weight, y.name]).filter(y => y[0] < 1500).map(y => [(y[0] + 150) * 1.4 ** y[1], 0, y[2]]).sort((a, b) => a[0] - b[0])[0]; // proche, mais surtout connu (note de l'IGN)
     x.name = x.name || (n ? n[2] : (x.where || '').split(',')[0] || 'un parking') + ' (parking)';
   }
   for (const x of kept) x.label = x.z != null && kept.some(y => y !== x && y.name === x.name) ? x.name.replace(/\)$/, `, ${Math.round(x.z)} m)`) : x.name;
@@ -291,7 +291,8 @@ async function wayTo(dest, start, alt = 0, tries = 3) {
 }
 async function waysTo(dest, starts, onFound) {
   const out = []; let failed = 0;
-  await pool(starts, 2, async s => { try { const w = await wayTo(dest, s); if (w) { out.push(w); out.sort((a, b) => a.cost - b.cost); onFound(out); } } catch { failed++; } });
+  out.starts = starts; for (const s of starts) s.state = 'calcul'; onFound(out);
+  await pool(starts, 2, async s => { try { const w = await wayTo(dest, s); s.state = w ? 'ok' : 'loin'; if (w) { out.push(w); out.sort((a, b) => a.cost - b.cost); } } catch { failed++; s.state = 'raté'; } onFound(out); });
   if (!out.length && failed) throw new Error('calcul indisponible');
   // les trajets passés par le profil de secours sont moins bons : on retente une fois le vrai calcul
   await pool(out.filter(w => w.sac === null).slice(0, 4), 2, async w => {
@@ -301,9 +302,44 @@ async function waysTo(dest, starts, onFound) {
   return out;
 }
 
+/* ---------- aller, retour, boucle ---------- */
+const SHAPES = { ar: 'Aller-retour', boucle: 'Boucle', aller: 'Aller seul', retour: 'Retour seul' };
+const shapeOf = h => h.shape || (h.ar ? 'ar' : 'aller');
+/* Rang du point où le retour commence, ou null pour un aller simple. */
+const turnIndex = h => h.segs.length > 1 ? null : shapeOf(h) === 'ar' ? Math.ceil(h.segs[0].length / 2) - 1 : shapeOf(h) === 'boucle' ? h.turn : null;
+function outward(h) {
+  const s = h.segs[0], t = turnIndex(h), k = shapeOf(h);
+  return k === 'ar' ? s.slice(0, t + 1) : k === 'retour' ? [...s].reverse() : k === 'boucle' ? h.rev ? s.slice(t).reverse() : s.slice(0, t + 1) : s;
+}
+/* Autre chemin pour rentrer : on interdit un bout de l'aller et on garde le retour le plus différent, sans trop rallonger. */
+async function otherWay(out) {
+  const m = measure([out]), r = Math.round(Math.max(100, Math.min(400, m.total * .05))), a = out[out.length - 1], b = out[0], found = [];
+  const ring = f => { const p = pointAt(m, m.total * f); return `${p[1].toFixed(6)},${p[0].toFixed(6)},${r}`; };
+  await pool([[0, ring(.5)], [0, ring(.7)], [0, ring(.3)], [1, '']], 2, async ([alt, avoid]) => {
+    try {
+      const { l, sac } = await routeOnPaths(a, b, true, undefined, alt, avoid), len = lineLen(l), s = l.filter((_, i) => i % 4 === 0), same = s.filter(p => project(m, p).off < 40).length / s.length;
+      if (same < .6 && len < m.total * 2.5 && dist(l[l.length - 1], b) < 300) found.push({ l, sac, score: same + Math.max(0, len / m.total - 1) * .35 });
+    } catch { }
+  });
+  return found.sort((x, y) => x.score - y.score)[0] || null;
+}
+/* Même rando sous une autre forme. Chaque forme s'enregistre à part. */
+async function reshape(h, shape) {
+  const go = outward(h), base = h.base || h.id, first = h.firstShape || shapeOf(h), title = h.title || h.name;
+  const x = { ...h, base, firstShape: first, title, shape, ar: shape === 'ar', rev: false, turn: null, id: shape === first ? base : base + '~' + shape, name: title + (shape === first ? '' : { ar: ' (aller-retour)', aller: ' (aller)', retour: ' (retour)', boucle: ' (boucle)' }[shape]), sac: h.sacGo !== undefined ? h.sacGo : h.sac, prof: null };
+  x.sacGo = x.sac; for (const k of ['kept', 'offline', 'around', 'date']) delete x[k];
+  if (shape === 'boucle') {
+    const back = await otherWay(go); if (!back) return null;
+    x.segs = [[...go, ...back.l.slice(1)]]; x.turn = go.length - 1; if (x.sac !== undefined && x.sac !== null) x.sac = Math.max(x.sac, back.sac);
+  } else x.segs = [shape === 'ar' ? [...go, ...[...go].reverse().slice(1)] : shape === 'retour' ? [...go].reverse() : [...go]];
+  return x;
+}
+/* Tracé parcouru à l'envers. */
+const reversed = (h, total) => ({ ...h, segs: flip(h.segs), prof: flipProf(h.prof, total), turn: h.turn == null ? h.turn : h.segs[0].length - 1 - h.turn, rev: !h.rev });
+const flipProf = (p, total) => p && { pr: p.pr.map(q => [total - q[0], q[1], -q[2]]).reverse(), up: p.down, down: p.up };
 /* Autres chemins depuis les mêmes départs : gardés s'ils diffèrent sur au moins un quart du trajet. */
 async function variants(dest, ways, onFound) {
-  const out = [...ways], half = w => w.segs[0].slice(0, Math.ceil(w.segs[0].length / 2)), jobs = ways.filter(w => !w.alt).slice(0, 3).flatMap(w => [[w, 1], [w, 2]]);
+  const out = Object.assign([...ways], { starts: ways.starts }), half = w => w.segs[0].slice(0, Math.ceil(w.segs[0].length / 2)), jobs = ways.filter(w => !w.alt).slice(0, 3).flatMap(w => [[w, 1], [w, 2]]);
   await pool(jobs, 2, async ([w, alt]) => {
     const v = await wayTo(dest, w.start, alt).catch(() => null); if (!v || v.cost > w.cost * 1.7) return;
     const pts = half(v), fresh = out.filter(o => dist(o.start.p, w.start.p) < 50).every(o => { const m = measure([half(o)]), some = pts.filter((_, i) => i % 5 === 0); return some.filter(p => project(m, p).off > 60).length > some.length / 4; });
