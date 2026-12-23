@@ -205,18 +205,43 @@ async function ignSearch(q, near) {
   const j = await getJSON('https://data.geopf.fr/geocodage/search?' + new URLSearchParams({ q, index: 'poi', limit: 6, ...(near ? { lat: near[0].toFixed(2), lon: near[1].toFixed(2) } : {}) }), {}, 12000);
   return j.features.map(f => {
     const p = f.properties, c = (p.category || []).join(' '), g = f.geometry.coordinates;
-    const kind = /lac|retenue|plan d'eau/.test(c) ? 'lac' : /sommet|pic|volcan/.test(c) ? 'sommet' : /refuge|abri/.test(c) ? 'refuge' : /\bcol\b/.test(c) ? 'col' : /cascade/.test(c) ? 'cascade' : /point de vue/.test(c) ? 'vue' : null;
+    const kind = /lac|retenue|plan d'eau/.test(c) ? 'lac' : /sommet|pic|volcan/.test(c) ? 'sommet' : /refuge|abri/.test(c) ? 'refuge' : /\bcol\b/.test(c) ? 'col' : /cascade/.test(c) ? 'cascade' : /point de vue/.test(c) ? 'vue' : /détail orographique|\bbaie\b/.test(c) ? 'autre' : null; // plateau, gorge, crête, calanque
     return { name: p.toponym || (p.name || [''])[0], p: [g[1], g[0]], kind, where: (p.city || []).slice(0, 1).join() };
   }).filter(x => x.name);
 }
+/* Ressemblance entre ce qui est tapé et un nom de lieu : 1 = tous les mots y sont, 0 = aucun. Une ou deux lettres d'écart sont permises. */
+const words = s => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/œ/g, 'oe').split(/[^a-z0-9]+/).filter(w => w && !/^(l|d|le|la|les|de|du|des|a|au|aux|en|et|sur|sous)$/.test(w));
+function typo(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) row = row.reduce((r, _, k) => { r.push(k ? Math.min(row[k] + 1, r[k - 1] + 1, row[k - 1] + (a[i - 1] === b[k - 1] ? 0 : 1)) : i); return r; }, []);
+  return row[b.length];
+}
+function alike(q, x) {
+  const Q = words(q), N = words(x.name), W = words(x.where || ''); if (!Q.length) return 0;
+  const best = (w, l) => Math.max(0, ...l.map(n => n === w ? 1 : typo(w, n) <= (w.length > 6 ? 2 : w.length > 3 ? 1 : 0) ? .85 : 0));
+  if (!Q.some(w => best(w, N))) return 0; // la commune seule ne suffit pas
+  return Q.reduce((t, w) => t + Math.max(best(w, N), best(w, W) * .8), 0) / Q.length;
+}
+/* OpenStreetMap et l'IGN ensemble, classés par ressemblance. `sure` : assez clair pour ouvrir le lieu sans demander. */
 async function findPlace(q, near) {
-  let r = await nominatim({ limit: 6, q }).catch(() => null);
-  if (!r || !r.length) { r = await ignSearch(q, near); if (!r.length && near) r = await ignSearch(q); } // près de soi, l'IGN peut ne rien rendre
-  r = r.map(x => ({ ...x, name: x.name || x.where.split(',')[0] }));
-  // le même lieu apparaît souvent deux fois (le lac et son poteau) : on garde la vraie destination
-  r = r.map((x, i) => [x, i]).sort((a, b) => (b[0].kind ? 1 : 0) - (a[0].kind ? 1 : 0) || a[1] - b[1]).map(x => x[0]);
-  const same = (a, b) => a.name.toLowerCase() === b.name.toLowerCase() && dist(a.p, b.p) < 2000;
-  return r.filter((x, i) => !r.slice(0, i).some(y => same(x, y)));
+  const r = await lookup(q, near), cut = q.replace(/(^|\s)([dl])(?=[aeiouyhéèêâî]\S{3})/gi, "$1$2'"); // « demparis » : apostrophe oubliée
+  if (cut === q || (r[0] && r[0].fit >= .75)) return r;
+  const r2 = await lookup(cut, near).catch(() => []); return r2[0] && r2[0].fit >= .75 ? r2 : r;
+}
+async function lookup(q, near) {
+  let failed = 0; const miss = () => { failed++; return []; };
+  const [osm, a, b] = await Promise.all([nominatim({ limit: 6, q }).catch(miss), ignSearch(q).catch(miss), near ? ignSearch(q, near).catch(() => []) : []]);
+  if (failed > 1 && !b.length) throw new Error('recherche indisponible');
+  const Q = words(q).join(' ');
+  let r = [...osm, ...a, ...b].map((x, i) => { const y = { ...x, name: x.name || (x.where || '').split(',')[0] }; y.fit = alike(q, y); y.exact = words(y.name).join(' ') === Q; y.rank = y.fit + (y.kind ? .2 : 0) + (y.exact ? .2 : 0) + (i < osm.length ? .05 : 0) - i * .001; return y; });
+  const top = Math.max(0, ...r.map(x => x.fit));
+  // un nom qui ressemble vraiment écarte les autres ; sinon on garde les réponses d'OpenStreetMap, qui connaît les surnoms et les noms étrangers
+  r = r.filter((x, i) => top >= .75 ? x.fit >= Math.max(.6, top - .2) : i < osm.length || x.fit >= .5).sort((x, y) => y.rank - x.rank);
+  // le même lieu apparaît souvent plusieurs fois (le lac et son poteau) : on garde la vraie destination
+  const same = (x, y) => words(x.name).join(' ') === words(y.name).join(' ') && dist(x.p, y.p) < (x.kind && y.kind && x.kind !== 'autre' && y.kind !== 'autre' ? 2000 : 6000);
+  r = r.filter((x, i) => !r.slice(0, i).some(y => same(x, y))).slice(0, 8);
+  r.sure = !!r.length && r[0].fit >= .75 && (r.length === 1 || r[0].exact && !!r[0].kind && words(q).length > 1 && !r.slice(1).some(x => x.exact));
+  return r;
 }
 /* IGN BD TOPO : rapide et complet en France. Vide ailleurs. */
 async function ign(type, filter, c, radius) {
@@ -284,7 +309,7 @@ async function wayTo(dest, start, alt = 0, tries = 3) {
   let spare = false; // le profil de secours ne transmet pas la cotation des sentiers
   const { l, sac } = await (alt ? routeOnPaths(start.p, dest.p, true, undefined, alt) : retry(i => { spare = i > 2; return routeOnPaths(start.p, dest.p, true, spare ? 'trekking' : undefined); }, tries)), len = lineLen(l), gap = dist(l[l.length - 1], dest.p);
   // centre d'un grand lac : le chemin s'arrête à la rive
-  if (gap > (dest.kind === 'lac' || dest.kind === 'autre' ? 800 : 250) || len < 300 || len > 16000) return null;
+  if (gap > (dest.kind === 'autre' ? 1500 : dest.kind === 'lac' ? 800 : 250) || len < 300 || len > 16000) return null;
   const short = dest.kind === 'sommet' && gap > 40; // le chemin s'arrête sous le sommet
   const seg = [...l, ...[...l].reverse().slice(1)], c = climb(seg.map(p => p[2])), key = [...start.p, ...dest.p].map(v => v.toFixed(4)).join('_') + (alt ? '_v' + alt : '');
   return { id: 'vers-' + key, kind: 'calc', ar: true, sac: spare ? null : sac, gap, short, name: `${dest.name} depuis ${start.name}${alt ? ', variante' : ''}`, from: start.name + (alt ? ', variante' : ''), start, alt, segs: [seg], len: len * 2, up: c.up, down: c.down, cost: len + c.up * 8 + (short ? 5000 : 0) };

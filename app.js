@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = 16; // à changer en même temps que sw.js
+const VERSION = 17; // à changer en même temps que sw.js
 const $ = s => document.querySelector(s), view = $('#view');
 /* h('p.cls', {attrs}, enfants) : le texte passe toujours par textContent */
 function h(sel, at, ...kids) {
@@ -132,17 +132,17 @@ const wayInfo = w => `${w.sac === null ? 'Difficulté inconnue, ' : w.sac > 3 ? 
 const passes = r => { if (!ex.len) return true; const [a, b] = ex.len.split('-').map(Number); return r.cut ? b >= 999 : r.len >= a * 1000 && r.len < b * 1000; };
 function explore(keep) {
   const top = keep ? view.scrollTop : 0, typed = keep ? view.querySelector('input[type=search]')?.value : ''; ex.open = false; trails.clearLayers();
-  const q = h('input', { type: 'search', placeholder: 'Lac, sommet, refuge, ville…', value: typed || '', 'aria-label': 'Chercher un lieu', enterkeyhint: 'search' }), places = h('div');
+  const q = h('input', { type: 'search', placeholder: 'Lac, sommet, refuge, ville…', value: (keep ? typed : ex.q) || '', 'aria-label': 'Chercher un lieu', enterkeyhint: 'search' }), places = h('div');
   const form = h('form.row', { onsubmit: async e => {
-    e.preventDefault(); if (!q.value.trim()) return; places.replaceChildren(h('p.soft', 0, 'Recherche du lieu…'));
+    e.preventDefault(); if (!q.value.trim()) return; ex.q = q.value; places.replaceChildren(h('p.soft', 0, 'Recherche du lieu…'));
     try {
       const two = /^(.+?)\s+(?:depuis|à partir d[eu]s?|au départ d[eu]s?|en partant d[eu]s?)\s+(.+)$/i.exec(q.value.trim()), r = await findPlace(two ? two[1] : q.value.trim(), me && me.ll); if (!r.length) return places.replaceChildren(h('p.soft', 0, 'Aucun lieu trouvé. Vérifie l\'orthographe.'));
       const pick = x => { if (x.kind) { ex.open = true; runSearch(x.p, x.name, true); openDest(x, two && two[2]); } else runSearch(x.p, x.name); };
-      if (r.length === 1) return pick(r[0]);
-      places.replaceChildren(h('ul.list', 0, r.map(x => h('li', 0, h('button', { style: 'grid-template-columns:1fr', onclick: () => pick(x) }, h('span', 0, h('b', 0, x.name), h('small', 0, x.where)))))));
+      if (r.sure) return pick(r[0]);
+      places.replaceChildren(h('p.soft', { style: 'margin-top:12px' }, r[0].fit < .75 ? `Pas de lieu nommé exactement « ${q.value.trim()} ». Tu cherchais peut-être :` : 'Lequel cherches-tu ?'), h('ul.list', 0, r.map(x => h('li', 0, h('button', { style: 'grid-template-columns:1fr', onclick: () => pick(x) }, h('span', 0, h('b', 0, x.name), h('small', 0, x.where)))))));
     } catch { places.replaceChildren(h('p.warn', 0, navigator.onLine ? 'La recherche de lieux ne répond pas. Réessaie dans un instant.' : 'La recherche a besoin d\'Internet.')); }
   } }, q, h('button.btn', { type: 'submit' }, 'Chercher'));
-  const near = h('button.btn.main.wide', { onclick: async () => { askCompass(); near.disabled = true; near.textContent = 'Recherche de ta position…'; try { await runSearch(await locate(), 'ta position'); } catch { explore(); } } }, 'Sentiers autour de moi');
+  const near = h('button.btn.main.wide', { onclick: async () => { askCompass(); near.disabled = true; near.textContent = 'Recherche de ta position…'; try { ex.q = ''; await runSearch(await locate(), 'ta position'); } catch { explore(); } } }, 'Sentiers autour de moi');
   const out = [form, places, near];
   if (ex.center) {
     const opt = (v, t, cur) => h('option', { value: v, selected: String(cur) === String(v) }, t);
