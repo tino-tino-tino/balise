@@ -152,6 +152,20 @@ async function loadRoute(id) {
   };
 }
 /* Altitudes : IGN en France, Open-Meteo ailleurs. */
+async function altitudes(P) {
+  const get = async ign => {
+    const z = [], size = ign ? 140 : 100;
+    for (let i = 0; i < P.length; i += size) {
+      const c = P.slice(i, i + size), la = c.map(p => p[0].toFixed(5)), lo = c.map(p => p[1].toFixed(5));
+      const v = ign ? (await getJSON(`https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?lon=${lo.join('|')}&lat=${la.join('|')}&resource=ign_rge_alti_wld&delimiter=|&zonly=true`)).elevations
+        : (await getJSON(`https://api.open-meteo.com/v1/elevation?latitude=${la}&longitude=${lo}`)).elevation;
+      if (v.some(e => e < -500)) throw new Error('hors couverture');
+      z.push(...v);
+    }
+    return z;
+  };
+  try { return await get(true); } catch { return get(false); }
+}
 async function profile(h) {
   const m = measure(h.segs), n = Math.max(2, Math.min(400, Math.ceil(m.total / 40)));
   if (m.pts.every(p => p[2] != null)) {
@@ -159,23 +173,12 @@ async function profile(h) {
     for (let i = 0; i < m.pts.length; i += step) pr.push([m.cum[i], m.pts[i][2], m.seg[i]]);
     return { pr, ...climbPr(m.pts.map((p, i) => [0, p[2], m.seg[i]])) };
   }
-  const ds = Array.from({ length: n }, (_, i) => m.total * i / (n - 1)), P = ds.map(d => pointAt(m, d)), z = [];
-  const get = async (ign) => {
-    z.length = 0; const size = ign ? 140 : 100;
-    for (let i = 0; i < n; i += size) {
-      const c = P.slice(i, i + size), la = c.map(p => p[0].toFixed(5)), lo = c.map(p => p[1].toFixed(5));
-      const v = ign ? (await getJSON(`https://data.geopf.fr/altimetrie/1.0/calcul/alti/rest/elevation.json?lon=${lo.join('|')}&lat=${la.join('|')}&resource=ign_rge_alti_wld&delimiter=|&zonly=true`)).elevations
-        : (await getJSON(`https://api.open-meteo.com/v1/elevation?latitude=${la}&longitude=${lo}`)).elevation;
-      if (v.some(e => e < -500)) throw new Error('hors couverture');
-      z.push(...v);
-    }
-  };
-  try { await get(true); } catch { await get(false); }
+  const ds = Array.from({ length: n }, (_, i) => m.total * i / (n - 1)), z = await altitudes(ds.map(d => pointAt(m, d)));
   let j = 0; const pr = ds.map((d, i) => { while (j < m.cum.length - 1 && m.cum[j] < d) j++; return [d, Math.round(z[i]), m.seg[j]]; });
   return { pr, ...climbPr(pr) };
 }
-async function routeOnPaths(a, b, full, prof = 'hiking-mountain') {
-  const g = await getJSON(`https://brouter.de/brouter?lonlats=${a[1].toFixed(6)},${a[0].toFixed(6)}|${b[1].toFixed(6)},${b[0].toFixed(6)}&profile=${prof}&alternativeidx=0&format=geojson`);
+async function routeOnPaths(a, b, full, prof = 'hiking-mountain', alt = 0) {
+  const g = await getJSON(`https://brouter.de/brouter?lonlats=${a[1].toFixed(6)},${a[0].toFixed(6)}|${b[1].toFixed(6)},${b[0].toFixed(6)}&profile=${prof}&alternativeidx=${alt}&format=geojson`);
   const l = g.features[0].geometry.coordinates.map(c => [c[1], c[0], c[2]]);
   if (l.length < 2) throw new Error('trop court');
   return full ? { l, sac: hardest(g.features[0].properties.messages) } : l;
@@ -241,35 +244,71 @@ async function destinations(center, radius) {
   out = out.filter(x => x.name && x.d <= radius).sort((a, b) => a.d - b.d);
   return out.filter((x, i) => !out.slice(0, i).some(y => y.name.toLowerCase() === x.name.toLowerCase() && dist(x.p, y.p) < 800));
 }
-/* Départs possibles : parkings IGN, sinon OSM ; à défaut villages et gares. */
-async function trailheads(p) {
-  const bad = /priv|crèche|école|client|résident|hôpital|mairie/i, R0 = 8000, none = () => [];
-  const [park, lieux, hab] = await Promise.all([ign('equipement_de_transport', "nature='Parking'", p, R0).catch(none), ign('lieu_dit_non_habite', "nature='Lieu-dit non habité'", p, R0).catch(none), ign('zone_d_habitation', 'toponyme IS NOT NULL', p, R0).catch(none)]);
-  const rando = park.filter(x => /touristique/i.test(x.detail)), names = [...lieux, ...hab].filter(x => x.name);
-  const lots = (rando.length > 2 ? rando : park).filter(x => !bad.test(x.name)).map(x => {
-    const near = (l, m) => l.map(y => [dist(y.p, x.p), y]).filter(y => y[0] < m).sort((a, b) => a[0] - b[0])[0], n = near(names, 1500);
-    return { ...x, name: x.name || (n ? n[1].name + ' (parking)' : 'un parking') };
-  });
-  let all = lots; // hors de France, ou parkings IGN trop rares
-  for (const q of ['parking', 'village', 'station']) if (all.length < 3) all.push(...(await around(q, p, R0).catch(none)).filter(x => !bad.test(x.name)).map(x => ({ ...x, name: x.name || x.where.split(',')[0] + ' (parking)' })));
+/* Départs possibles : parkings IGN et OSM réunis ; à défaut villages et gares.
+   On garde ceux qui promettent la marche la moins fatigante, en couvrant tous les versants. */
+const within = (ms, p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('trop lent')), ms))]);
+async function trailheads(p, R0 = 9000) {
+  const bad = /priv|crèche|école|client|résident|hôpital|mairie/i, none = () => [];
+  const [park, osm, lieux, hab] = await Promise.all([ign('equipement_de_transport', "nature='Parking'", p, R0).catch(none), within(6000, around('parking', p, R0)).catch(none), ign('lieu_dit_non_habite', "nature='Lieu-dit non habité'", p, R0).catch(none), ign('zone_d_habitation', 'toponyme IS NOT NULL', p, R0).catch(none)]);
+  let all = [...park, ...osm].filter(x => !bad.test(x.name));
+  for (const q of ['village', 'station']) if (all.length < 3) all.push(...(await around(q, p, R0).catch(none)).filter(x => !bad.test(x.name)));
+  if (all.length < 3 && R0 < 14000) return trailheads(p, 14000);
   if (!all.length) throw new Error('départs indisponibles');
-  const kept = []; for (const x of all.sort((a, b) => a.d - b.d)) if (!kept.some(y => dist(x.p, y.p) < 350)) kept.push(x);
-  return kept.slice(0, 6);
+  // un seul parking par groupe de voisins, de préférence nommé ou signalé comme touristique
+  const worth = x => (x.name ? 2 : 0) + (/touristique/i.test(x.detail) ? 1 : 0), lots = [];
+  for (const x of all.sort((a, b) => worth(b) - worth(a) || a.d - b.d)) if (!lots.some(y => dist(x.p, y.p) < 350)) lots.push(x);
+  const near = lots.sort((a, b) => a.d - b.d).slice(0, 120), z = await within(8000, altitudes([p, ...near.map(x => x.p)])).catch(() => null);
+  near.forEach((x, i) => { x.z = z && z[i + 1]; x.guess = x.d * 1.4 + (z ? Math.abs(z[0] - x.z) * 8 : 0) - (worth(x) ? 600 : 0); x.side = Math.floor(bearing(p, x.p) / 45); });
+  const kept = []; near.sort((a, b) => a.guess - b.guess);
+  for (const max of [2, 99]) for (const x of near) if (kept.length < 10 && !kept.some(y => dist(x.p, y.p) < 600) && kept.filter(y => y.side === x.side).length < max) kept.push(x);
+  const names = [...hab.map(x => [x, .6]), ...lieux.map(x => [x, 1])].filter(x => x[0].name); // un hameau parle plus qu'un lieu-dit
+  for (const x of kept) {
+    const n = x.name ? null : names.map(([y, k]) => [dist(y.p, x.p), k, y.name]).filter(y => y[0] < 1500).sort((a, b) => a[0] * a[1] - b[0] * b[1])[0];
+    x.name = x.name || (n ? n[2] : (x.where || '').split(',')[0] || 'un parking') + ' (parking)';
+  }
+  for (const x of kept) x.label = x.z != null && kept.some(y => y !== x && y.name === x.name) ? x.name.replace(/\)$/, `, ${Math.round(x.z)} m)`) : x.name;
+  return kept.map(x => ({ name: x.label, p: x.p, d: x.d }));
+}
+/* Départ choisi par son nom : le lieu de ce nom le plus proche de la destination. */
+async function startNamed(q, dest) {
+  for (const t of new Set([q, q.replace(/^(la|le|les|l['’])\s*/i, '')])) {
+    const l = [...await around(t, dest.p, 16000).catch(() => []), ...await ignSearch(t, dest.p).catch(() => [])].map(x => ({ ...x, d: dist(x.p, dest.p) })).filter(x => x.name && x.d < 16000 && x.d > 200);
+    const w = s => s.normalize('NFD').replace(/[^a-z ]/gi, '').toLowerCase().replace(/^(la|le|les|l) ?\b/, '').trim(), n = w(t);
+    const rank = x => { const m = w(x.name); return m === n ? 0 : m.startsWith(n) ? 1 : m.includes(n) ? 2 : 3; }; // le nom exact d'abord
+    if (l.length) return l.sort((a, b) => rank(a) - rank(b) || a.d - b.d)[0];
+  }
+  return null;
 }
 async function retry(fn, n = 3) { for (let i = 1; ; i++) try { return await fn(i); } catch (e) { if (i >= n) throw e; await new Promise(r => setTimeout(r, 900 * i)); } }
-async function wayTo(dest, start) {
+async function wayTo(dest, start, alt = 0, tries = 3) {
   let spare = false; // le profil de secours ne transmet pas la cotation des sentiers
-  const { l, sac } = await retry(i => { spare = i > 1; return routeOnPaths(start.p, dest.p, true, spare ? 'trekking' : undefined); }), len = lineLen(l), gap = dist(l[l.length - 1], dest.p);
+  const { l, sac } = await (alt ? routeOnPaths(start.p, dest.p, true, undefined, alt) : retry(i => { spare = i > 2; return routeOnPaths(start.p, dest.p, true, spare ? 'trekking' : undefined); }, tries)), len = lineLen(l), gap = dist(l[l.length - 1], dest.p);
   // centre d'un grand lac : le chemin s'arrête à la rive
   if (gap > (dest.kind === 'lac' || dest.kind === 'autre' ? 800 : 250) || len < 300 || len > 16000) return null;
   const short = dest.kind === 'sommet' && gap > 40; // le chemin s'arrête sous le sommet
-  const seg = [...l, ...[...l].reverse().slice(1)], c = climb(seg.map(p => p[2])), key = [...start.p, ...dest.p].map(v => v.toFixed(4)).join('_');
-  return { id: 'vers-' + key, kind: 'calc', ar: true, sac: spare ? null : sac, gap, short, name: `${dest.name} depuis ${start.name}`, from: start.name, segs: [seg], len: len * 2, up: c.up, down: c.down, cost: len + c.up * 8 + (short ? 5000 : 0) };
+  const seg = [...l, ...[...l].reverse().slice(1)], c = climb(seg.map(p => p[2])), key = [...start.p, ...dest.p].map(v => v.toFixed(4)).join('_') + (alt ? '_v' + alt : '');
+  return { id: 'vers-' + key, kind: 'calc', ar: true, sac: spare ? null : sac, gap, short, name: `${dest.name} depuis ${start.name}${alt ? ', variante' : ''}`, from: start.name + (alt ? ', variante' : ''), start, alt, segs: [seg], len: len * 2, up: c.up, down: c.down, cost: len + c.up * 8 + (short ? 5000 : 0) };
 }
 async function waysTo(dest, starts, onFound) {
   const out = []; let failed = 0;
   await pool(starts, 2, async s => { try { const w = await wayTo(dest, s); if (w) { out.push(w); out.sort((a, b) => a.cost - b.cost); onFound(out); } } catch { failed++; } });
   if (!out.length && failed) throw new Error('calcul indisponible');
+  // les trajets passés par le profil de secours sont moins bons : on retente une fois le vrai calcul
+  await pool(out.filter(w => w.sac === null).slice(0, 4), 2, async w => {
+    const v = await wayTo(dest, w.start, 0, 1).catch(() => null);
+    if (v) { out[out.indexOf(w)] = v; out.sort((a, b) => a.cost - b.cost); onFound(out); }
+  });
+  return out;
+}
+
+/* Autres chemins depuis les mêmes départs : gardés s'ils diffèrent sur au moins un quart du trajet. */
+async function variants(dest, ways, onFound) {
+  const out = [...ways], half = w => w.segs[0].slice(0, Math.ceil(w.segs[0].length / 2)), jobs = ways.filter(w => !w.alt).slice(0, 3).flatMap(w => [[w, 1], [w, 2]]);
+  await pool(jobs, 2, async ([w, alt]) => {
+    const v = await wayTo(dest, w.start, alt).catch(() => null); if (!v || v.cost > w.cost * 1.7) return;
+    const pts = half(v), fresh = out.filter(o => dist(o.start.p, w.start.p) < 50).every(o => { const m = measure([half(o)]), some = pts.filter((_, i) => i % 5 === 0); return some.filter(p => project(m, p).off > 60).length > some.length / 4; });
+    if (fresh && !out.some(o => o.id === v.id)) { out.push(v); out.sort((a, b) => a.cost - b.cost); onFound(out); }
+  });
   return out;
 }
 

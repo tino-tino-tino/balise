@@ -130,8 +130,8 @@ function explore(keep) {
   const form = h('form.row', { onsubmit: async e => {
     e.preventDefault(); if (!q.value.trim()) return; places.replaceChildren(h('p.soft', 0, 'Recherche du lieu…'));
     try {
-      const r = await findPlace(q.value.trim(), me && me.ll); if (!r.length) return places.replaceChildren(h('p.soft', 0, 'Aucun lieu trouvé. Vérifie l\'orthographe.'));
-      const pick = x => { if (x.kind) { ex.open = true; runSearch(x.p, x.name, true); openDest(x); } else runSearch(x.p, x.name); };
+      const two = /^(.+?)\s+(?:depuis|à partir d[eu]s?|au départ d[eu]s?|en partant d[eu]s?)\s+(.+)$/i.exec(q.value.trim()), r = await findPlace(two ? two[1] : q.value.trim(), me && me.ll); if (!r.length) return places.replaceChildren(h('p.soft', 0, 'Aucun lieu trouvé. Vérifie l\'orthographe.'));
+      const pick = x => { if (x.kind) { ex.open = true; runSearch(x.p, x.name, true); openDest(x, two && two[2]); } else runSearch(x.p, x.name); };
       if (r.length === 1) return pick(r[0]);
       places.replaceChildren(h('ul.list', 0, r.map(x => h('li', 0, h('button', { style: 'grid-template-columns:1fr', onclick: () => pick(x) }, h('span', 0, h('b', 0, x.name), h('small', 0, x.where)))))));
     } catch { places.replaceChildren(h('p.warn', 0, navigator.onLine ? 'La recherche de lieux ne répond pas. Réessaie dans un instant.' : 'La recherche a besoin d\'Internet.')); }
@@ -173,12 +173,22 @@ function explore(keep) {
 const backToList = () => { sel.clearLayers(); extra.clearLayers(); over.clearLayers(); map.addLayer(trails); if (ex.center) map.fitBounds(L.latLng(ex.center).toBounds(ex.radius * 2)); explore(); };
 
 /* ---------- destination : itinéraires calculés depuis les parkings ---------- */
-const found = new Map();
-async function openDest(d) {
+const found = new Map(), mine = new Map(); // itinéraires calculés, et ceux dont le départ a été choisi à la main
+async function openDest(d, from) {
   ex.open = true; $('#btn-area').hidden = true; map.removeLayer(trails); sel.clearLayers(); extra.clearLayers(); over.clearLayers();
-  const key = d.p.join(), box = h('div'), again = () => openDest(d);
-  render(h('button.back', { onclick: backToList }, '← Retour'), h('h1', 0, d.name), h('p.soft', { style: 'margin-top:6px' }, 'Itinéraires à pied depuis les parkings les plus proches, calculés sur les chemins d\'OpenStreetMap.'), box,
-    h('button.btn.wide.block', { onclick: async e => {
+  const key = d.p.join(), box = h('div'), again = () => openDest(d), own = h('input', { type: 'text', placeholder: 'Hameau, parking, col…', 'aria-label': 'Lieu de départ', enterkeyhint: 'go' }), ownBtn = h('button.btn', { type: 'submit' }, 'Calculer');
+  const fromPlace = async q => {
+    ownBtn.disabled = true; ownBtn.textContent = 'Calcul…';
+    try {
+      const s = await startNamed(q, d), w = s && await wayTo(d, { p: s.p, name: s.name }); if (w) mine.set(key, [w, ...(mine.get(key) || []).filter(x => x.id !== w.id)]);
+      if (no !== viewNo) return true; if (w) { open(w); return true; }
+      toast(s ? `Pas de chemin de moins de 16 km depuis ${s.name}.` : `« ${q} » introuvable à moins de 16 km.`);
+    } catch { toast(navigator.onLine ? 'Le calcul d\'itinéraire ne répond pas. Réessaie dans un instant.' : 'Il faut Internet pour calculer un itinéraire.'); }
+    ownBtn.disabled = false; ownBtn.textContent = 'Calculer';
+  };
+  render(h('button.back', { onclick: backToList }, '← Retour'), h('h1', 0, d.name), h('p.soft', { style: 'margin-top:6px' }, 'Itinéraires à pied depuis les parkings autour, calculés sur les chemins d\'OpenStreetMap.'), box,
+    h('h2.block', 0, 'Partir d\'ailleurs'), h('form.row', { style: 'margin-top:8px', onsubmit: e => { e.preventDefault(); const q = own.value.trim(); if (q) fromPlace(q); } }, own, ownBtn),
+    h('button.btn.wide', { onclick: async e => {
       const b = e.currentTarget; b.disabled = true; b.textContent = 'Calcul depuis ta position…';
       try { const w = await wayTo(d, { p: me ? me.ll : await locate(), name: 'ma position' }); if (w) { if (no === viewNo) open(w); return; } toast('Trop loin à pied (plus de 16 km aller) ou aucun chemin.'); } catch { toast('Itinéraire impossible à calculer depuis ta position.'); }
       b.disabled = false; b.textContent = 'Partir de ma position';
@@ -186,22 +196,27 @@ async function openDest(d) {
   const no = viewNo, open = async w => { over.clearLayers(); detail(await Hikes.get(w.id) || w, again); };
   L.circleMarker(d.p, { radius: 8, color: '#fff', weight: 3, fillColor: '#1b1f1e', fillOpacity: 1 }).bindTooltip(h('span', 0, d.name), { permanent: true, direction: 'top', offset: [0, -8] }).addTo(sel);
   release(); map.setView(d.p, 13); autoBase(d.p);
-  const draw = (l, done) => {
+  const draw = (l, done, doing = 'Calcul des autres départs…') => {
     if (no !== viewNo) return; over.clearLayers();
-    const top = l.slice(0, 5);
+    const own = mine.get(key) || [], top = [...own, ...l.filter(x => !own.some(y => y.id === x.id))];
     box.replaceChildren(h('ul.list', 0, top.map(w => {
       const line = L.polyline(w.segs[0].slice(0, Math.ceil(w.segs[0].length / 2)).map(p => [p[0], p[1]]), { color: '#6d1f9c', weight: 4, opacity: .8 }).on('click', () => open(w)).bindTooltip(h('span', 0, 'Depuis ' + w.from), { sticky: true }).addTo(over);
       const hi = on => () => { line.setStyle(on ? { color: '#d6005c', weight: 6, opacity: 1 } : { color: '#6d1f9c', weight: 4, opacity: .8 }); if (on) line.bringToFront(); };
       return h('li', 0, h('button', { style: 'grid-template-columns:1fr auto', onclick: () => open(w), onmouseenter: hi(true), onmouseleave: hi(false) }, h('span', 0, h('b', 0, 'Depuis ' + w.from), h('small', 0, `${w.sac === null ? 'Difficulté inconnue, ' : w.sac > 3 ? `Haute montagne (T${w.sac}), ` : ''}${w.short ? 'S\'arrête sous le sommet, ' : ''}+${fr(w.up)} m, ${dur(hikeTime(w.len, w.up, w.down))} aller-retour`)), h('span.km', 0, km(w.len))));
-    })), done ? '' : h('p.soft', { role: 'status', style: 'margin-top:12px' }, 'Calcul des autres départs…'));
+    })), done ? l.more ? '' : h('button.btn.wide', { onclick: async e => {
+      e.currentTarget.disabled = true; draw(l, false, 'Recherche de variantes…');
+      const r = await variants(d, l, x => draw(x, false, 'Recherche de variantes…')); r.more = true; found.set(key, r); if (no !== viewNo) return;
+      draw(r, true); if (r.length === l.length) toast('Pas d\'autre chemin vraiment différent.');
+    } }, 'Chercher des variantes') : h('p.soft', { role: 'status', style: 'margin-top:12px' }, doing));
     if (done && top.length) release(), map.fitBounds(L.latLngBounds(top.flatMap(w => w.segs[0].map(p => [p[0], p[1]]))), { padding: [40, 40] });
   };
+  if (from) { own.value = from; box.replaceChildren(h('p.soft.block', { role: 'status' }, 'Calcul de l\'itinéraire…')); if (await fromPlace(from)) return; }
   if (found.has(key)) return draw(found.get(key), true);
   box.replaceChildren(h('p.soft.block', { role: 'status' }, 'Recherche des départs possibles…'));
   try {
     const st = await trailheads(d.p), l = st.length ? await waysTo(d, st, x => draw(x, false)) : [];
     if (l.length) { found.set(key, l); return draw(l, true); }
-    if (no === viewNo) box.replaceChildren(h('p.warn.block', 0, 'Aucun chemin trouvé depuis un parking à moins de 8 km. Essaie depuis ta position, ou trace le parcours dans « Créer ».'));
+    if (no === viewNo) box.replaceChildren(h('p.warn.block', 0, 'Aucun chemin trouvé depuis un parking proche. Indique un départ ci-dessous, essaie depuis ta position, ou trace le parcours dans « Créer ».'));
   } catch { if (no === viewNo) box.replaceChildren(h('p.warn.block', 0, navigator.onLine ? 'Le calcul d\'itinéraire ne répond pas.' : 'Le calcul d\'itinéraire a besoin d\'Internet.'), h('button.btn', { onclick: again }, 'Réessayer')); }
 }
 map.on('dragend', () => { if (tab === 'explore' && !nav && !ex.open && !ex.busy && map.getZoom() >= 10 && navigator.onLine) $('#btn-area').hidden = false; });
