@@ -211,7 +211,7 @@ async function ignSearch(q, near) {
 }
 async function findPlace(q, near) {
   let r = await nominatim({ limit: 6, q }).catch(() => null);
-  if (!r || !r.length) r = await ignSearch(q, near);
+  if (!r || !r.length) { r = await ignSearch(q, near); if (!r.length && near) r = await ignSearch(q); } // près de soi, l'IGN peut ne rien rendre
   r = r.map(x => ({ ...x, name: x.name || x.where.split(',')[0] }));
   // le même lieu apparaît souvent deux fois (le lac et son poteau) : on garde la vraie destination
   r = r.map((x, i) => [x, i]).sort((a, b) => (b[0].kind ? 1 : 0) - (a[0].kind ? 1 : 0) || a[1] - b[1]).map(x => x[0]);
@@ -248,8 +248,8 @@ async function destinations(center, radius) {
    On garde ceux qui promettent la marche la moins fatigante, en couvrant tous les versants. */
 const within = (ms, p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('trop lent')), ms))]);
 async function trailheads(p, R0 = 9000) {
-  const bad = /priv|crèche|école|client|résident|hôpital|mairie/i, none = () => [];
-  const [park, osm, lieux, hab, cols] = await Promise.all([ign('equipement_de_transport', "nature='Parking'", p, R0).catch(none), within(6000, around('parking', p, R0)).catch(none), ign('lieu_dit_non_habite', "nature='Lieu-dit non habité'", p, R0).catch(none), ign('zone_d_habitation', 'toponyme IS NOT NULL', p, R0).catch(none), ign('detail_orographique', "nature='Col' AND toponyme IS NOT NULL", p, R0).catch(none)]);
+  const bad = /priv|crèche|école|client|résident|hôpital|mairie/i, none = () => [], ask = (t, q) => retry(() => ign(t, q, p, R0), 2).catch(none);
+  const [park, osm, lieux, hab, cols] = await Promise.all([ask('equipement_de_transport', "nature='Parking'"), within(6000, around('parking', p, R0)).catch(none), ask('lieu_dit_non_habite', "nature='Lieu-dit non habité'"), ask('zone_d_habitation', 'toponyme IS NOT NULL'), ask('detail_orographique', "nature='Col' AND toponyme IS NOT NULL")]);
   let all = [...park, ...osm].filter(x => !bad.test(x.name));
   for (const q of ['village', 'station']) if (all.length < 3) all.push(...(await around(q, p, R0).catch(none)).filter(x => !bad.test(x.name)));
   if (all.length < 3 && R0 < 14000) return trailheads(p, 14000);

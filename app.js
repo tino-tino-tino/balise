@@ -1,4 +1,5 @@
 'use strict';
+const VERSION = 16; // à changer en même temps que sw.js
 const $ = s => document.querySelector(s), view = $('#view');
 /* h('p.cls', {attrs}, enfants) : le texte passe toujours par textContent */
 function h(sel, at, ...kids) {
@@ -173,6 +174,7 @@ function explore(keep) {
         h('span.km', 0, r.cut ? '> ' + fr(Math.max(1, Math.floor(r.len / 1000))) + ' km' : '≈ ' + km(r.len))));
     })));
   } else out.push(h('p.soft.block', 0, 'Cherche un lac, un sommet ou un refuge pour voir comment y monter. Ou trouve un circuit balisé, télécharge-le avec sa carte, puis suis-le au GPS même sans réseau. Gratuit et sans compte.'));
+  if (!ex.center) out.push(versionLine());
   render(out); view.scrollTop = top;
 }
 const backToList = () => { sel.clearLayers(); extra.clearLayers(); over.clearLayers(); map.addLayer(trails); if (ex.center) map.fitBounds(L.latLng(ex.center).toBounds(ex.radius * 2)); explore(); };
@@ -346,7 +348,7 @@ async function saved() {
   render(h('button.btn.wide', { onclick: () => $('#file').click() }, 'Importer un fichier GPX'),
     h('h2.block', 0, 'À faire'), plan.length ? h('ul.list', 0, plan.map(item)) : h('p.soft', 0, 'Aucune rando enregistrée. Ouvre un sentier dans « Explorer » et télécharge-le.'),
     done.length ? [h('h2.block', 0, 'Randos faites'), h('ul.list', 0, done.map(item))] : null,
-    est && all.length ? h('p.soft.block', 0, `Espace utilisé : ${mo(est.usage)}.`) : null);
+    est && all.length ? h('p.soft.block', 0, `Espace utilisé : ${mo(est.usage)}.`) : null, versionLine());
 }
 $('#file').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
@@ -497,9 +499,29 @@ async function stopNav() {
   await Hikes.put(x); toast('Rando enregistrée dans « Mes randos ».'); go('saved');
 }
 
+/* ---------- mises à jour ---------- */
+/* La nouvelle version s'installe seule. Si on n'a encore rien fait, la page se recharge ; sinon un bandeau le propose. */
+let reg = null;
+async function updates() {
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+  const known = !!navigator.serviceWorker.controller; let used = false;
+  addEventListener('pointerdown', () => { used = true; }, { once: true });
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!known) return; if (!used && !nav && !job) location.reload(); else $('#update').hidden = false; });
+  $('#update').onclick = () => { if (job) return toast('Attends la fin du téléchargement.'); location.reload(); };
+  try { reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }); } catch { return; }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => { }); });
+}
+async function checkUpdate(e) {
+  const b = e.currentTarget; if (!navigator.onLine) return toast('Il faut Internet pour chercher une mise à jour.');
+  b.disabled = true; b.textContent = 'Vérification…';
+  try { await reg.update(); toast(reg.installing || reg.waiting ? 'Nouvelle version trouvée, installation…' : 'Tu as la dernière version.'); } catch { toast('Vérification impossible pour le moment.'); }
+  b.disabled = false; b.textContent = 'Chercher une mise à jour';
+}
+const versionLine = () => h('p.soft.block', 0, `Balise, version ${VERSION}. `, h('button.link', { onclick: checkUpdate }, 'Chercher une mise à jour'));
+
 /* ---------- démarrage ---------- */
 (async () => {
-  if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => { });
+  updates();
   const old = await State.get('nav').catch(() => null);
   go(navigator.onLine ? 'explore' : 'saved');
   if (old) { startNav(old.hike, () => go('saved'), old); toast('Rando en cours reprise.'); return; }
